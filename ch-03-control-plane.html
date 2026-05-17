@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.03 — The Control Plane &amp; the Reconcile Loop</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="03">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 03 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 03</span><span class="dot"></span><span>Part One · Foundations</span></p>
+    <h1 class="chapter-title">The control plane,<br>and the <em>reconcile loop</em>.</h1>
+    <p class="chapter-deck">If you only understand one thing about Kubernetes, understand this chapter. Everything else is variations on the theme.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      The cluster is a small, distributed program. It has a database (etcd), one process that owns
+      writes to that database (the API server), and a population of clients that watch the database
+      for changes they care about and act on them (controllers and kubelets). That is the entire shape.
+      Once you internalise it, ninety percent of Kubernetes behaviour stops being mysterious.
+    </p>
+
+    <h2>The five processes that matter</h2>
+
+    <p>
+      A Kubernetes cluster splits cleanly into a <em>control plane</em> (the brain) and <em>nodes</em>
+      (the muscles). EKS hides the control plane behind an HTTPS endpoint and bills you a flat fee for
+      it &mdash; you cannot SSH to your API server. Conceptually it is still these processes:
+    </p>
+
+    <table>
+      <thead><tr><th>Process</th><th>Lives on</th><th>Job</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><code>etcd</code></td>
+          <td>control plane</td>
+          <td>The database. A small Raft-replicated key-value store that holds every object in the cluster.</td>
+        </tr>
+        <tr>
+          <td><code>kube-apiserver</code></td>
+          <td>control plane</td>
+          <td>The only thing that talks to etcd. Authenticates, validates, admits, serves the REST &amp; watch API.</td>
+        </tr>
+        <tr>
+          <td><code>kube-scheduler</code></td>
+          <td>control plane</td>
+          <td>A controller with one job: when a Pod has no node, pick a node, write that decision back.</td>
+        </tr>
+        <tr>
+          <td><code>kube-controller-manager</code></td>
+          <td>control plane</td>
+          <td>A bag of built-in controllers (Deployment, ReplicaSet, Endpoints, Node, Job, &hellip;) packed into one process.</td>
+        </tr>
+        <tr>
+          <td><code>kubelet</code></td>
+          <td>every node</td>
+          <td>The agent on each machine. Watches for Pods bound to its node and tells containerd to start them.</td>
+        </tr>
+        <tr>
+          <td><code>kube-proxy</code></td>
+          <td>every node</td>
+          <td>Programs iptables / IPVS rules so that traffic to a Service IP lands on a backing Pod IP.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <p>
+      The diagram below is the single mental model worth keeping. Every fancy thing &mdash; Karpenter
+      provisioning EC2, KEDA polling Kafka, Argo applying manifests, cert-manager rotating TLS &mdash;
+      is another box pointing at the API server with a watch arrow.
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 720 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Control plane shape">
+
+        <!-- etcd -->
+        <rect class="box-em" x="300" y="20" width="120" height="46" rx="3"/>
+        <text class="lbl-em" x="360" y="42" text-anchor="middle">etcd</text>
+        <text class="lbl" x="360" y="58" text-anchor="middle">Raft KV store</text>
+
+        <!-- API server -->
+        <rect class="box-em" x="240" y="100" width="240" height="60" rx="3"/>
+        <text class="lbl-em" x="360" y="124" text-anchor="middle">kube-apiserver</text>
+        <text class="lbl" x="360" y="140" text-anchor="middle">REST · auth · admit · watch</text>
+
+        <path class="arr-em" d="M 360 70 V 96"/>
+        <polygon points="360,100 355,90 365,90" fill="var(--terra)"/>
+        <text class="lbl" x="368" y="84" style="font-style:italic">sole writer</text>
+
+        <!-- left side: clients (controllers) -->
+        <g transform="translate(20,180)">
+          <text class="lbl-em" x="0" y="-6">controllers · watchers</text>
+          <rect class="box" x="0" y="0"  width="180" height="28" rx="2"/>
+          <text class="lbl" x="10" y="19">scheduler</text>
+          <rect class="box" x="0" y="34" width="180" height="28" rx="2"/>
+          <text class="lbl" x="10" y="53">controller-manager (Deploy, RS, …)</text>
+          <rect class="box" x="0" y="68" width="180" height="28" rx="2"/>
+          <text class="lbl" x="10" y="87">Karpenter · KEDA · Argo · cert-manager</text>
+          <rect class="box" x="0" y="102" width="180" height="28" rx="2"/>
+          <text class="lbl" x="10" y="121">your future operator</text>
+        </g>
+
+        <!-- arrows from controllers to API -->
+        <path class="arr" d="M 200 195 Q 240 165 270 140"/>
+        <polygon points="270,140 262,140 265,148" fill="var(--ink-soft)"/>
+        <path class="arr dash" d="M 270 150 Q 240 175 200 215"/>
+        <polygon points="200,215 207,210 207,220" fill="var(--ink-soft)"/>
+        <text class="lbl" x="218" y="170">watch · patch</text>
+
+        <!-- right side: nodes -->
+        <g transform="translate(520,180)">
+          <text class="lbl-em" x="0" y="-6">nodes</text>
+          <rect class="box" x="0" y="0"  width="180" height="60" rx="2"/>
+          <text class="lbl" x="10" y="20">node-1</text>
+          <text class="lbl" x="10" y="38">  kubelet · kube-proxy</text>
+          <text class="lbl" x="10" y="55">  containerd · runc</text>
+          <rect class="box" x="0" y="72" width="180" height="60" rx="2"/>
+          <text class="lbl" x="10" y="92">node-2</text>
+          <text class="lbl" x="10" y="110">  kubelet · kube-proxy</text>
+          <text class="lbl" x="10" y="127">  containerd · runc</text>
+        </g>
+
+        <path class="arr" d="M 480 140 Q 510 180 520 210"/>
+        <polygon points="520,210 514,202 522,200" fill="var(--ink-soft)"/>
+        <path class="arr dash" d="M 520 220 Q 500 175 480 150"/>
+        <polygon points="480,150 488,150 484,142" fill="var(--ink-soft)"/>
+        <text class="lbl" x="495" y="180">watch · status</text>
+
+        <text class="lbl" x="50" y="335" style="font-style:italic">every arrow is HTTP/2 to the API server</text>
+      </svg>
+      <figcaption><span class="label">Fig. 03.1</span><span>One database. One writer. Many watchers. This is the entire architecture.</span></figcaption>
+    </figure>
+
+    <h2>etcd: a small, opinionated database</h2>
+
+    <p>
+      etcd is a Raft-replicated key-value store. It is small (a few hundred MB of data in most clusters)
+      and held to a very tight latency budget &mdash; the API server fronts every read and write, and
+      the cluster is sensitive to etcd hiccups. On EKS, you do not see etcd. AWS runs it for you behind
+      the API server endpoint, and the closest you get to its existence is a billing line.
+    </p>
+
+    <p>
+      etcd does two things the rest of Kubernetes leans on hard:
+    </p>
+
+    <ol>
+      <li><strong>Linearizable reads and writes.</strong> When the API server says &ldquo;the object now
+        has resourceVersion 12,094&rdquo;, every subsequent read sees a version &ge; 12,094. There is
+        one timeline.</li>
+      <li><strong>Watches.</strong> A client can ask etcd (via the API server) &ldquo;notify me about
+        every change to objects with this label, starting from resourceVersion X.&rdquo; The watch is a
+        long-lived HTTP/2 stream. This is how controllers stay current without polling.</li>
+    </ol>
+
+    <p>
+      The watch primitive is the technical reason Kubernetes scales the way it does. If every controller
+      polled the API every second, a large cluster would melt. Instead, the API server holds open watches
+      and pushes deltas, and controllers maintain a local in-memory <em>informer cache</em> &mdash; a
+      mirror of the objects they care about, kept fresh by the watch stream. Every controller you will
+      meet uses client-go's <a href="https://pkg.go.dev/k8s.io/client-go/tools/cache">informer</a>
+      machinery, and so do all the operators (Karpenter, KEDA, Argo). When somebody says &ldquo;the
+      controller resynced&rdquo;, that is what they are talking about.
+    </p>
+
+    <h2>kube-apiserver: the only door</h2>
+
+    <p>
+      The API server is a stateless HTTP/2 service. You can run several of them in front of one etcd.
+      Its job, in order:
+    </p>
+
+    <ol>
+      <li><strong>Authenticate.</strong> Who is calling? On EKS this is normally a webhook to IAM via
+        <code>aws-auth</code> / the new EKS access entries, plus client-cert and service-account-token
+        modes for in-cluster callers.</li>
+      <li><strong>Authorize.</strong> Are they allowed to perform this verb on this resource? This is
+        RBAC (Role, RoleBinding, ClusterRole, ClusterRoleBinding).</li>
+      <li><strong>Admit.</strong> Mutating webhooks may rewrite the request (sidecar injection,
+        defaulting). Validating webhooks may reject it (policy engines like Kyverno or OPA).</li>
+      <li><strong>Validate.</strong> Against the OpenAPI schema for that resource version.</li>
+      <li><strong>Persist.</strong> Write to etcd, with optimistic concurrency on
+        <code>metadata.resourceVersion</code>.</li>
+      <li><strong>Notify.</strong> Any open watch streams that match the object get the delta.</li>
+    </ol>
+
+    <p>
+      Every word of this matters in practice. Admission webhooks are an extension point you will
+      encounter frequently: <em>this is how Kong Mesh injects its sidecar into your pod</em>. The
+      injection is a mutating admission webhook that intercepts pod creation and adds an extra container
+      to the spec before it ever reaches etcd. From etcd's point of view the pod always had two
+      containers.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; webhook failures cascade</p>
+      <p>
+        A misconfigured admission webhook can break the cluster entirely. If your validating webhook
+        has <code>failurePolicy: Fail</code> and the service backing the webhook goes down, the API
+        server starts rejecting every creation of the resources that webhook watches. In the worst case
+        you reject the very pods that <em>are</em> the webhook, and you cannot recover without
+        admin-side intervention. Always pair <code>Fail</code> with a tight namespace selector that
+        excludes <code>kube-system</code> and the webhook's own namespace.
+      </p>
+    </aside>
+
+    <h2>The reconcile loop: the same pattern, repeated everywhere</h2>
+
+    <p>
+      Every controller, whether built into the controller-manager or installed as a third-party
+      operator, follows the same loop. Mentally:
+    </p>
+
+    <pre class="code"><span class="filename">controller, in pseudocode</span><span class="k">for</span> event <span class="k">in</span> watch(resource):
+    obj      = informer.get(event.key)         <span class="c"># desired state</span>
+    actual   = inspect_world(obj)              <span class="c"># observed state</span>
+    actions  = diff(actual, obj.spec)
+    <span class="k">for</span> a <span class="k">in</span> actions:
+        apply(a)                               <span class="c"># side effects</span>
+    patch(obj.status, observed_facts)          <span class="c"># write back what we saw</span></pre>
+
+    <p>
+      Things to notice. The controller never <em>asks</em> the API server &ldquo;are there new events?&rdquo;
+      &mdash; the watch is push-based. The controller is also expected to be <em>level-driven</em>, not
+      edge-driven: if it misses an event, the next periodic resync will hand it the current object and
+      it should still compute the right actions. This is what makes the system robust to controller
+      restarts. A Karpenter pod crashing for thirty seconds is uninteresting; when it comes back, it
+      reads the world from the API server's cache and continues from wherever it is.
+    </p>
+
+    <h3>Status is a thing the controller writes</h3>
+
+    <p>
+      A core convention worth absorbing: every Kubernetes object splits into <code>spec</code> (what
+      you want) and <code>status</code> (what is). You write to spec; the controller writes to status.
+      <code>kubectl describe</code>'s &ldquo;Conditions&rdquo; section, the <code>Available</code> and
+      <code>Progressing</code> flags on a Deployment, the bound state of a PVC, the <code>Ready</code>
+      column on a pod &mdash; all of it is some controller telling you, via status, what it currently
+      believes to be true.
+    </p>
+
+    <p>
+      The reason this matters for debugging: when something is wrong, the question is always &ldquo;is
+      the status field saying what I want, and if not, which controller owns that field?&rdquo; A pod
+      stuck in <code>Pending</code> is the scheduler talking. A deployment stuck at
+      <code>2/3 ready</code> is the deployment controller waiting on the ReplicaSet controller waiting
+      on a pod. Trace the owner.
+    </p>
+
+    <h2>A worked example: <code>kubectl apply</code> on a Deployment</h2>
+
+    <p>
+      You run <code>kubectl apply -f payments.yaml</code> for a Spring Boot service. Concretely:
+    </p>
+
+    <ol>
+      <li><code>kubectl</code> reads your kubeconfig, picks the API server endpoint and credentials
+        (likely an IAM principal via the AWS CLI exec-credential plugin on EKS), and POSTs the
+        Deployment to <code>/apis/apps/v1/namespaces/payments/deployments</code>.</li>
+      <li>The API server authenticates you (IAM webhook), authorises you (RBAC: do you have
+        <code>create</code> on <code>deployments.apps</code> in <code>payments</code>?), runs mutating
+        webhooks (your sidecar injector adds a Kuma data plane container; a defaulter sets
+        <code>imagePullPolicy: IfNotPresent</code>), runs validating webhooks (Kyverno checks you have
+        <code>resources.requests</code> set), validates the shape, and writes to etcd. You get back the
+        Deployment object with a populated <code>metadata.uid</code>, <code>resourceVersion</code>, and
+        <code>creationTimestamp</code>.</li>
+      <li>The <strong>deployment controller</strong>, watching deployments, sees the new object. Its
+        spec asks for 3 replicas. It creates a ReplicaSet (also via the API server &mdash; controllers
+        never talk to etcd directly).</li>
+      <li>The <strong>replicaset controller</strong>, watching replicasets, sees a new ReplicaSet with
+        a desired count of 3 and current count of 0. It creates 3 Pod objects (again via the API
+        server).</li>
+      <li>The <strong>scheduler</strong>, watching pods with <code>spec.nodeName</code> unset, picks
+        them up. It runs its filtering and scoring logic (do they fit? which node has the most room?
+        any affinity? any taints?), picks a node, and patches each pod's <code>spec.nodeName</code>.</li>
+      <li>The <strong>kubelet</strong> on each chosen node, watching pods with its own name in
+        <code>spec.nodeName</code>, sees a new pod. It asks containerd to pull the image
+        (<code>ecr.eu-west-2.amazonaws.com/payments:1.4.2</code>), creates the necessary namespaces, runs
+        the container, and starts reporting status: <code>Pending</code> &rarr;
+        <code>ContainerCreating</code> &rarr; <code>Running</code> &rarr; <code>Ready</code> (once the
+        readiness probe passes).</li>
+      <li>Status flows back up the chain. Pod ready &rarr; ReplicaSet's <code>readyReplicas</code> ticks
+        up &rarr; Deployment's <code>availableReplicas</code> ticks up &rarr; <code>kubectl rollout
+        status</code> finally exits zero.</li>
+    </ol>
+
+    <p>
+      Nobody in this story has direct knowledge of anyone else. The Deployment controller does not call
+      the ReplicaSet controller. Each step is &ldquo;notice an object, compute, create or patch another
+      object.&rdquo; The chain is implicit in the data, not in the code. This is the property that
+      makes the system extensible: you can insert your own controller anywhere by writing one that
+      watches your CRD and creates Deployments. Karpenter, KEDA, and Argo all sit in exactly that
+      position.
+    </p>
+
+    <h2>Resource versions &amp; optimistic concurrency</h2>
+
+    <p>
+      Every object has a <code>metadata.resourceVersion</code>, which is essentially etcd's revision
+      number at the time of the last write. When you PUT an object back, the API server checks that the
+      version you submitted matches the one in etcd. If not, you get
+      <code>409 Conflict</code>. Two controllers cannot quietly clobber each other.
+    </p>
+
+    <p>
+      In practice, controllers use <em>patches</em> (specifically <em>server-side apply</em>, increasingly,
+      or strategic merge patches) to mutate only the fields they own. A Deployment controller updates
+      the spec; a HorizontalPodAutoscaler updates <code>replicas</code>; the deployment controller does
+      not fight the HPA because it does not own <code>replicas</code> in the SSA sense. Field ownership
+      is the relatively recent answer to the long-standing &ldquo;who owns what&rdquo; question.
+    </p>
+
+    <h2>Kubelet and kube-proxy on the node</h2>
+
+    <p>
+      These are the two processes the control plane reaches out to indirectly. Both watch the API server
+      and act locally.
+    </p>
+
+    <p>
+      <strong>Kubelet</strong> is the agent. It watches pods bound to its node, calls containerd's CRI
+      to pull images and start containers, mounts volumes, runs probes, and reports status. It also
+      registers the node itself (you do not create Node objects; the kubelet does on startup) and
+      heartbeats by patching the node's lease. If the lease lapses, the node-lifecycle controller marks
+      the node NotReady and eventually evicts its pods.
+    </p>
+
+    <p>
+      <strong>kube-proxy</strong> is the data-path piece for Services. It watches Service and
+      EndpointSlice objects and reprograms the kernel's iptables or IPVS rules so that packets to a
+      Service ClusterIP get rewritten to a healthy backing pod IP. We will spend Chapter 5 here.
+    </p>
+
+    <p>
+      Worth noting: in newer setups (including some EKS configurations), kube-proxy is being replaced
+      by Cilium's eBPF-based equivalent, which does the same job with less iptables churn. You will see
+      either; the data-plane outcome is the same.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Your EKS control plane is a managed black box in eu-west-2 across three availability zones.
+        AWS runs etcd, the API server, the controller-manager, and the scheduler. You pay roughly
+        $0.10/hour per cluster for the privilege. The nodes are yours &mdash; either managed node
+        groups (ASGs) or, increasingly, Karpenter-provisioned EC2 instances (chapter 7). The
+        <code>aws-auth</code> ConfigMap or the new EKS Access Entries decide which IAM principals can
+        reach the API server. Almost every &ldquo;why can't I reach my cluster&rdquo; story is about
+        either VPN, the access entry table, or a stale kubeconfig.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 04</h2>
+
+    <ol>
+      <li>The cluster is etcd plus the API server plus watchers. Internalise the watch.</li>
+      <li>Spec is what you want; status is what the controller saw. They are written by different parties.</li>
+      <li>Every action of consequence is a controller noticing a delta and patching another object.</li>
+      <li>Extensibility means inserting your own watcher of your own resource. We do that in chapter 16.</li>
+      <li>EKS hides the control plane from you. You can still reason about it; you cannot SSH to it.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, run <code>kubectl get events --sort-by=.lastTimestamp -A | tail -40</code>. Events
+        are the audit log of the reconcile loop talking out loud: which controller did what to which
+        object, when. Pick one event and follow the object: <code>kubectl describe</code> it, look at
+        its <code>ownerReferences</code>, follow them up to the parent. You will see Deployment &rarr;
+        ReplicaSet &rarr; Pod laid out explicitly. The diagrams in this chapter are not abstractions;
+        they are visible in your cluster.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-02-why-k8s.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Why Kubernetes Exists</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-04-workloads.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Pods, Deployments, and the Workload Zoo</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.09 — Ingress, Gateway API, Kong</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="09">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 09 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 09</span><span class="dot"></span><span>Part Four · Edges &amp; Identity <span class="tag tag--redpin">Red Pin</span></span></p>
+    <h1 class="chapter-title">Ingress, Gateway API,<br>and <em>Kong</em>.</h1>
+    <p class="chapter-deck">How a YAML in your cluster becomes a real load balancer in your VPC &mdash; and why there are typically three layers between the public internet and a pod.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      Services (Chapter 5) handle traffic <em>inside</em> the cluster. They do not, by themselves,
+      expose anything to the outside world. The job of getting requests from a customer's browser to
+      a pod is split across several pieces, and at a fintech the split typically looks like:
+      AWS edge &rarr; ALB &rarr; in-cluster API gateway (Kong) &rarr; Service &rarr; Pod. This
+      chapter walks each layer and shows where the seams sit.
+    </p>
+
+    <h2>What an Ingress object actually is</h2>
+
+    <p>
+      An <code>Ingress</code> is a Kubernetes resource that describes HTTP routing rules: &ldquo;requests
+      to <code>api.redpin.com</code> for path <code>/payments/*</code> should go to the
+      <code>payments</code> Service on port 80.&rdquo; The Ingress itself is a piece of declarative
+      data. It does nothing on its own. <em>Something else</em> &mdash; an <strong>ingress
+      controller</strong> &mdash; has to watch Ingress objects and turn them into real packet
+      handling.
+    </p>
+
+    <p>
+      This is yet another instance of the reconcile loop: the Ingress is the spec, the ingress
+      controller is the controller, and the ingress controller writes its status back saying what
+      address the rule is reachable at. There is no built-in ingress controller. You install one.
+      Common ones:
+    </p>
+
+    <ul>
+      <li><strong>ingress-nginx.</strong> Runs NGINX as a pod, watches Ingress objects, rewrites
+        its config. Cluster-internal data plane.</li>
+      <li><strong>AWS Load Balancer Controller.</strong> Translates Ingress objects into real AWS
+        ALBs. Data plane is AWS, outside the cluster.</li>
+      <li><strong>Kong Ingress Controller.</strong> Watches Ingresses (and Kong's own CRDs),
+        configures Kong gateway pods. Data plane is in-cluster Kong.</li>
+      <li><strong>Contour, Traefik, Emissary</strong> &hellip; several more.</li>
+    </ul>
+
+    <p>
+      The choice of controller is the consequential decision. The Ingress YAML is mostly the same
+      across them; the resulting topology is very different.
+    </p>
+
+    <pre class="code"><span class="filename">a minimal Ingress &mdash; ingress class is the dispatch</span><span class="k">apiVersion</span>: networking.k8s.io/v1
+<span class="k">kind</span>: Ingress
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments-api
+  <span class="k">namespace</span>: payments
+  <span class="k">annotations</span>:
+    <span class="k">alb.ingress.kubernetes.io/scheme</span>: internet-facing
+    <span class="k">alb.ingress.kubernetes.io/target-type</span>: ip
+<span class="k">spec</span>:
+  <span class="k">ingressClassName</span>: alb            <span class="c"># which controller picks this up</span>
+  <span class="k">rules</span>:
+    - <span class="k">host</span>: api.redpin.com
+      <span class="k">http</span>:
+        <span class="k">paths</span>:
+          - <span class="k">path</span>: /payments
+            <span class="k">pathType</span>: Prefix
+            <span class="k">backend</span>:
+              <span class="k">service</span>:
+                <span class="k">name</span>: payments
+                <span class="k">port</span>: { <span class="k">number</span>: 80 }</pre>
+
+    <p>
+      <code>ingressClassName</code> is the dispatch. If your cluster has both <code>alb</code> and
+      <code>kong</code> controllers installed, an Ingress with <code>ingressClassName: alb</code>
+      becomes an AWS ALB; one with <code>ingressClassName: kong</code> becomes Kong routes. The same
+      manifest shape, different controllers.
+    </p>
+
+    <h2>The AWS Load Balancer Controller</h2>
+
+    <p>
+      This is a controller that runs as a Deployment in your cluster and watches three things:
+      Ingress objects (which it turns into ALBs), Service objects of type LoadBalancer (which it
+      turns into NLBs, if so annotated), and its own <code>TargetGroupBinding</code> CRD. When you
+      create an Ingress with <code>ingressClassName: alb</code>, it:
+    </p>
+
+    <ol>
+      <li>Calls the EC2/ELBv2 API to create an Application Load Balancer with listeners on 80 and
+        443.</li>
+      <li>For each rule, creates an ALB target group and registers either pod IPs (if
+        <code>target-type: ip</code>) or node IPs (if <code>target-type: instance</code>).</li>
+      <li>Configures ALB listener rules to match the host/path conditions and forward to the right
+        target group.</li>
+      <li>Manages a TLS certificate &mdash; either an ACM cert you supplied via annotation, or one
+        discovered by SNI.</li>
+      <li>Writes the ALB's DNS name back to the Ingress's <code>status.loadBalancer</code> field, so
+        <code>kubectl get ingress</code> shows it.</li>
+    </ol>
+
+    <p>
+      The IP target type (the modern default) skips the kube-proxy hop entirely: the ALB talks
+      directly to pod IPs over the VPC. This is faster, more accurate health-checking, and
+      eliminates a SNAT step. It also means the AWS LB Controller needs to know your pods' IPs in
+      real time, which it does by watching EndpointSlices.
+    </p>
+
+    <h3>Why this controller is &ldquo;an operator&rdquo;</h3>
+
+    <p>
+      Because it watches Kubernetes objects and reconciles real-world AWS state. If you delete an
+      Ingress, the controller deletes the ALB. If you change the host rule, the controller updates
+      the listener rule. If somebody deletes the ALB in the AWS console, the controller notices and
+      recreates it (this is the wholesome surprise people have when they try to clean up &ldquo;orphan&rdquo;
+      ALBs by hand).
+    </p>
+
+    <p>
+      The controller's IAM permissions are extensive (ELBv2 read/write, EC2 describe, ACM read,
+      WAFv2 attach) and supplied via IRSA (chapter 12). The IAM policy is the most security-sensitive
+      part of the install &mdash; it can create internet-facing load balancers.
+    </p>
+
+    <h2>The Gateway API &mdash; the modern reframe</h2>
+
+    <p>
+      Ingress has limitations that have aged poorly. It is a single CRD owned by the application
+      team, but it implicitly carries cluster-wide decisions (which controller, which load
+      balancer, which TLS certs). It has weak support for TCP, gRPC, and traffic splitting. It uses
+      annotations as a side channel for everything the spec doesn't model &mdash; and there are
+      many such things, all controller-specific.
+    </p>
+
+    <p>
+      The Gateway API is the successor. Three resources, three personas:
+    </p>
+
+    <ul>
+      <li><strong><code>GatewayClass</code></strong> &mdash; cluster-scope, owned by the platform
+        team. &ldquo;Here is a class of gateway that exists; here is its controller.&rdquo;</li>
+      <li><strong><code>Gateway</code></strong> &mdash; namespaced, owned by the platform or
+        network team. &ldquo;This is an actual load balancer; here are its listeners and the TLS
+        config.&rdquo;</li>
+      <li><strong><code>HTTPRoute</code></strong> (and <code>TCPRoute</code>, <code>TLSRoute</code>,
+        <code>GRPCRoute</code>) &mdash; namespaced, owned by the application team. &ldquo;Attach
+        these routes to that gateway.&rdquo;</li>
+    </ul>
+
+    <p>
+      The separation matches who actually owns each decision in a real organisation. The platform
+      team decides what gateways exist; the application team decides what their service looks like
+      from outside. Cross-namespace attachment is controlled by <code>ReferenceGrant</code>, so the
+      payments team can attach to a gateway in <code>edge</code> only if the edge team explicitly
+      allowed it.
+    </p>
+
+    <p>
+      Adoption is in progress. The AWS LB Controller supports Gateway API for ALBs in recent
+      versions; Kong's gateway also supports it. The migration path is non-trivial but inevitable
+      &mdash; Gateway API is where the ecosystem is headed.
+    </p>
+
+    <h2>Kong &mdash; an in-cluster API gateway</h2>
+
+    <p>
+      Kong (the gateway, not Kong Mesh) is software that runs as a Deployment in your cluster and
+      acts as an L7 reverse proxy with policy. Customers hit Kong; Kong applies auth, rate limiting,
+      request transformation, header rewriting, and forwards to a Service inside the cluster.
+    </p>
+
+    <p>
+      &ldquo;Why is Kong here at all? Doesn't the ALB do this?&rdquo; The answer is that ALBs are
+      good L7 load balancers but very basic API gateways. They can do:
+    </p>
+
+    <ul>
+      <li>TLS termination.</li>
+      <li>Host/path routing.</li>
+      <li>WAF integration (separately, via AWS WAF).</li>
+      <li>Some authentication via OIDC and Cognito.</li>
+    </ul>
+
+    <p>
+      They cannot do, or do well:
+    </p>
+
+    <ul>
+      <li>API key management at scale, with per-key rate limits and analytics.</li>
+      <li>Consumer-aware throttling (this customer's quota is 1k RPS, that one is 10k).</li>
+      <li>Request/response transformation (rewriting payloads, stripping fields, signing).</li>
+      <li>Plugin-based extensibility (auth schemes, custom headers, logging targets).</li>
+      <li>A consistent admin API that's the same across cloud and on-prem.</li>
+    </ul>
+
+    <p>
+      Kong is the layer where partner/customer API concerns live. For a fintech, that is a lot of
+      concerns: clients have API keys, each key has a tier with a quota, requests get signed for
+      replay, traffic gets logged for audit. The ALB is the entry point; Kong is the gateway; the
+      Service behind it is just the implementation.
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 720 240" xmlns="http://www.w3.org/2000/svg">
+        <!-- internet -->
+        <text class="lbl-em" x="20" y="30">internet</text>
+        <rect class="box" x="20" y="40" width="100" height="36" rx="2"/>
+        <text class="lbl" x="70" y="62" text-anchor="middle">client</text>
+
+        <!-- ALB -->
+        <rect class="box-em" x="160" y="40" width="120" height="36" rx="2"/>
+        <text class="lbl-em" x="220" y="62" text-anchor="middle">ALB</text>
+        <text class="lbl" x="220" y="92" text-anchor="middle" style="fill:var(--ink-faint)">TLS, host routing</text>
+
+        <!-- Kong -->
+        <rect class="box-em" x="320" y="40" width="160" height="36" rx="2"/>
+        <text class="lbl-em" x="400" y="62" text-anchor="middle">Kong gateway</text>
+        <text class="lbl" x="400" y="92" text-anchor="middle" style="fill:var(--ink-faint)">api-keys, rate-limit, transform</text>
+
+        <!-- service -->
+        <rect class="box-em" x="520" y="40" width="120" height="36" rx="2"/>
+        <text class="lbl-em" x="580" y="62" text-anchor="middle">Service</text>
+        <text class="lbl" x="580" y="92" text-anchor="middle" style="fill:var(--ink-faint)">payments</text>
+
+        <!-- arrows -->
+        <line class="arr-em" x1="120" y1="58" x2="158" y2="58"/>
+        <polygon points="164,58 154,53 154,63" fill="var(--terra)"/>
+        <line class="arr-em" x1="280" y1="58" x2="318" y2="58"/>
+        <polygon points="324,58 314,53 314,63" fill="var(--terra)"/>
+        <line class="arr-em" x1="480" y1="58" x2="518" y2="58"/>
+        <polygon points="524,58 514,53 514,63" fill="var(--terra)"/>
+
+        <!-- VPC boundary -->
+        <rect x="150" y="20" width="500" height="80" rx="3" fill="none" stroke="var(--rule)" stroke-dasharray="3 4"/>
+        <text class="lbl" x="155" y="116" style="fill:var(--ink-faint);font-style:italic">VPC · EKS cluster</text>
+
+        <!-- pods -->
+        <g transform="translate(520,150)">
+          <rect class="box" x="0" y="0" width="40" height="32" rx="2"/>
+          <rect class="box" x="44" y="0" width="40" height="32" rx="2"/>
+          <rect class="box" x="88" y="0" width="40" height="32" rx="2"/>
+          <text class="lbl" x="0" y="50">pods</text>
+        </g>
+        <path class="arr" d="M 580 90 V 148"/>
+        <polygon points="580,154 575,144 585,144" fill="var(--ink-soft)"/>
+      </svg>
+      <figcaption><span class="label">Fig. 09.1</span><span>A typical Red Pin edge: AWS ALB does the transport, Kong does the API contract, the Service does the work.</span></figcaption>
+    </figure>
+
+    <h3>Kong's data model, briefly</h3>
+
+    <p>
+      Kong has four core entities:
+    </p>
+
+    <ul>
+      <li><strong>Service.</strong> An upstream Kong forwards to (a URL, or a Kubernetes Service).
+        Not to be confused with the Kubernetes Service.</li>
+      <li><strong>Route.</strong> A predicate (host, path, method, headers) that maps a request to a
+        Kong Service.</li>
+      <li><strong>Consumer.</strong> An API client. Has credentials (API key, JWT, OAuth).</li>
+      <li><strong>Plugin.</strong> A piece of policy attached to a Service, Route, Consumer, or
+        globally. <code>key-auth</code>, <code>rate-limiting</code>, <code>cors</code>,
+        <code>jwt</code>, <code>request-transformer</code>, and so on.</li>
+    </ul>
+
+    <p>
+      When run on Kubernetes via the Kong Ingress Controller, Kong's configuration is expressed as
+      either:
+    </p>
+
+    <ul>
+      <li>Standard Kubernetes Ingress objects (limited expressiveness).</li>
+      <li>Kong's own CRDs (<code>KongConsumer</code>, <code>KongPlugin</code>,
+        <code>KongClusterPlugin</code>, <code>KongIngress</code>), which expose Kong's full
+        feature set.</li>
+      <li>Increasingly, Gateway API resources with Kong-specific extensions.</li>
+    </ul>
+
+    <pre class="code"><span class="filename">attaching a rate-limit plugin to an Ingress</span><span class="k">apiVersion</span>: configuration.konghq.com/v1
+<span class="k">kind</span>: KongPlugin
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments-rate-limit
+  <span class="k">namespace</span>: payments
+<span class="k">plugin</span>: rate-limiting
+<span class="k">config</span>:
+  <span class="k">minute</span>: 100
+  <span class="k">policy</span>: redis
+  <span class="k">redis_host</span>: <span class="s">kong-redis.kong.svc.cluster.local</span>
+<span class="c">---</span>
+<span class="k">apiVersion</span>: networking.k8s.io/v1
+<span class="k">kind</span>: Ingress
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments-api
+  <span class="k">namespace</span>: payments
+  <span class="k">annotations</span>:
+    <span class="k">konghq.com/plugins</span>: <span class="s">payments-rate-limit</span>     <span class="c"># the join</span>
+<span class="k">spec</span>:
+  <span class="k">ingressClassName</span>: kong
+  <span class="k">rules</span>:
+    - <span class="k">host</span>: api.redpin.com
+      <span class="k">http</span>:
+        <span class="k">paths</span>:
+          - { <span class="k">path</span>: /payments, <span class="k">pathType</span>: Prefix, <span class="k">backend</span>: { <span class="k">service</span>: { <span class="k">name</span>: payments, <span class="k">port</span>: { <span class="k">number</span>: 80 } } } }</pre>
+
+    <h3>DB-less vs db-backed Kong</h3>
+
+    <p>
+      Kong can run in two modes: with a Postgres database (the &ldquo;control plane&rdquo; pattern,
+      where the DB is the source of truth) or DB-less, where its config is pushed in via the
+      ingress controller. On Kubernetes, DB-less is the increasingly common choice &mdash; the
+      Ingress Controller becomes the control plane, watching Kubernetes resources and pushing config
+      to Kong gateway pods through their admin API. No separate DB to operate, no DB to back up,
+      no DB upgrade window.
+    </p>
+
+    <h2>How the layers actually interact</h2>
+
+    <p>
+      Walk a request:
+    </p>
+
+    <ol>
+      <li>Client resolves <code>api.redpin.com</code> &mdash; gets the ALB's DNS name.</li>
+      <li>TLS handshake to the ALB; SNI selects the ACM certificate.</li>
+      <li>ALB matches host + path, forwards to its target group: Kong gateway pods.</li>
+      <li>Kong terminates the request, applies plugins (verify API key, increment rate limit
+        counter, transform headers, log).</li>
+      <li>Kong forwards to the configured upstream &mdash; the <code>payments</code> Service
+        ClusterIP &mdash; via standard cluster networking (kube-proxy, EndpointSlice).</li>
+      <li>kube-proxy DNATs to a healthy payments pod's IP. The pod handles the request.</li>
+      <li>Response goes back the same way; Kong logs the outcome to Coralogix via its
+        <code>http-log</code> plugin.</li>
+    </ol>
+
+    <p>
+      Three layers means three places to look when something is wrong: ALB target group health
+      checks in CloudWatch, Kong's <code>/metrics</code> endpoint or admin API, and the pod's logs.
+      A useful habit: include a request-id header at the ALB layer and propagate it through Kong to
+      the application; a single grep across logs can trace the whole path.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; Kong as a SPOF</p>
+      <p>
+        Kong is the only thing between the ALB and your services. If the Kong Deployment
+        misconfigures, every API request fails. Run multiple replicas, spread them across AZs,
+        give them a PDB, and treat Kong upgrades with at least as much care as application
+        upgrades. The ALB-to-Kong target group will mark a pod unhealthy in seconds; the issue is
+        usually <em>config</em> failures (a bad plugin config), not pod-level failures.
+      </p>
+    </aside>
+
+    <h2>External-DNS &mdash; the small one that makes it all hang together</h2>
+
+    <p>
+      One more piece worth knowing: <em>external-dns</em>, another operator. It watches Ingresses
+      and Services with annotations like <code>external-dns.alpha.kubernetes.io/hostname</code>
+      and creates the matching Route53 records pointing at the resulting ALB DNS names. Without
+      it, every Ingress would need a manual DNS step in Route53. With it, the platform-team
+      experience is &ldquo;make an Ingress, get a working URL.&rdquo;
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Expect <em>both</em> Kong Gateway and the AWS Load Balancer Controller installed.
+        Customer-facing API traffic almost certainly enters via an internet-facing ALB and is
+        forwarded to Kong's data plane pods. Internal service-to-service traffic at L7 may also go
+        through Kong (for consistent observability and key management) or through Kong Mesh
+        (chapter 10) for L4/L7 mTLS. cert-manager handles internal TLS certs; external-dns syncs
+        Route53. Each of these is an operator. The chain looks fragile written down; in practice it
+        is one of the more stable parts of the platform.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 10</h2>
+
+    <ol>
+      <li>An Ingress is data; the Ingress Controller is what makes it real. Choose the controller,
+        not the YAML, deliberately.</li>
+      <li>AWS LB Controller turns Ingress objects into real ALBs/NLBs via the AWS API. It owns the
+        load balancer; do not edit it in the console.</li>
+      <li>Gateway API is the modern reframe with clearer roles. Adopt it when you can.</li>
+      <li>Kong sits between the ALB and your services to do the things ALBs cannot: API keys,
+        consumer-aware throttling, transformation. DB-less + ingress controller is the modern shape.</li>
+      <li>Three layers means three places to debug. Make your request IDs travel.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, list ingresses across the cluster: <code>kubectl get ingress -A</code>. Pick
+        one with an ALB and look at its annotations &mdash; you'll see what the AWS LB Controller
+        is being told (scheme, target type, SSL cert ARN, security groups). Then look at the
+        resulting ALB in the AWS console (read-only): its listener rules will mirror the Ingress
+        rules and its target group will hold pod IPs that you can cross-reference with
+        <code>kubectl get pods -o wide</code>. The two views describe the same reality from
+        different ends.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-08-keda.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Workload Scaling &mdash; KEDA</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-10-kong-mesh.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Service Mesh &mdash; Kong Mesh (Kuma)</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kubernetes — Operations Manual</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="00">
+
+<header class="topbar">
+  <div class="topbar__brand"><span class="dot"></span>Kubernetes &nbsp;·&nbsp; Operations Manual</div>
+  <div class="topbar__center">Vol. I &nbsp;—&nbsp; for the application engineer</div>
+  <div class="topbar__right">
+    <button class="theme-toggle" type="button" aria-label="Toggle theme">☾ dark</button>
+  </div>
+</header>
+
+<main class="cover">
+
+  <div class="cover__overhead">
+    <span>Edition 01</span>
+    <span class="rule"></span>
+    <span>London · eu-west-2</span>
+  </div>
+
+  <h1 class="cover__title">Kubernetes,<br><em>without</em> the brochure.</h1>
+
+  <p class="cover__deck">
+    A working mental model of the platform you operate &mdash; control loops, schedulers,
+    bin-packers, meshes, and the specific tools your team actually runs in production.
+  </p>
+
+  <div class="cover__byline">
+    <div><span>Audience</span><strong>Senior backend, new to ops</strong></div>
+    <div><span>Format</span><strong>16 chapters · ~28k words</strong></div>
+    <div><span>Stack focus</span><strong>EKS · Karpenter · KEDA · Kong</strong></div>
+    <div><span>Style</span><strong>Why before how</strong></div>
+  </div>
+
+</main>
+
+<section class="cover" style="padding-top:2rem;padding-bottom:0;">
+  <p class="kicker">Preface — read this first</p>
+
+  <p style="font-family:var(--display);font-style:italic;font-size:1.35rem;line-height:1.4;color:var(--ink-soft);max-width:38rem;">
+    Kubernetes is not a clean abstraction. It is a federation of control loops that argue politely
+    with each other until reality matches a YAML file. The interesting part is the argument, not the YAML.
+  </p>
+
+  <p>
+    The premise of this manual: you already understand processes, supervision, sockets, DNS, load
+    balancing, message queues, and database connection pools. You have built and deployed real systems.
+    What you have not built is a <em>system that builds systems</em>, which is what Kubernetes is.
+    Everything here is framed against that distinction.
+  </p>
+
+  <p>
+    Sections marked <span class="tag tag--redpin">Red&nbsp;Pin</span> dig into the specific tools your
+    company runs &mdash; Karpenter for nodes, KEDA for event-driven scaling, Kong for gateway and mesh,
+    IRSA for AWS identity, Helm and Argo for delivery, Coralogix and Dynatrace for telemetry. The rest
+    is the substrate you need to make those choices make sense.
+  </p>
+
+  <p>
+    Read chapters in order the first time. After that, the index is the index &mdash; jump where you
+    need. Every chapter ends with one concrete thing you can poke at in a real cluster (your non-prod
+    EKS, or a local <code>kind</code> cluster) to confirm the model.
+  </p>
+</section>
+
+<nav class="toc">
+  <h2>Table of Contents</h2>
+
+  <section class="toc__section">
+    <h3 class="toc__section-head"><span class="num">Part One</span> Foundations</h3>
+    <ol class="toc__list" style="list-style:none">
+      <li><a class="toc__entry" href="ch-01-containers.html">
+        <span class="ch-num">01</span>
+        <span>
+          <span class="ch-title">The Container, Properly Understood</span>
+          <span class="ch-sub">Namespaces, cgroups, and what an image actually is.</span>
+        </span>
+        <span class="ch-tag">Foundation</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-02-why-k8s.html">
+        <span class="ch-num">02</span>
+        <span>
+          <span class="ch-title">Why Kubernetes Exists</span>
+          <span class="ch-sub">The problem Compose and Swarm could not solve.</span>
+        </span>
+        <span class="ch-tag">Foundation</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-03-control-plane.html">
+        <span class="ch-num">03</span>
+        <span>
+          <span class="ch-title">The Control Plane &amp; The Reconcile Loop</span>
+          <span class="ch-sub">Why &ldquo;declarative&rdquo; is not marketing.</span>
+        </span>
+        <span class="ch-tag">Foundation</span>
+      </a></li>
+    </ol>
+  </section>
+
+  <section class="toc__section">
+    <h3 class="toc__section-head"><span class="num">Part Two</span> Workloads &amp; Substrate</h3>
+    <ol class="toc__list" style="list-style:none">
+      <li><a class="toc__entry" href="ch-04-workloads.html">
+        <span class="ch-num">04</span>
+        <span>
+          <span class="ch-title">Pods, Deployments, and the Workload Zoo</span>
+          <span class="ch-sub">StatefulSets, DaemonSets, Jobs, and when each makes sense.</span>
+        </span>
+        <span class="ch-tag">Primitives</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-05-networking.html">
+        <span class="ch-num">05</span>
+        <span>
+          <span class="ch-title">Networking Inside the Cluster</span>
+          <span class="ch-sub">Services, kube-proxy, CoreDNS, and the AWS VPC CNI.</span>
+        </span>
+        <span class="ch-tag">Network</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-06-scheduling.html">
+        <span class="ch-num">06</span>
+        <span>
+          <span class="ch-title">Scheduling &amp; the Resource Model</span>
+          <span class="ch-sub">Requests, limits, QoS, taints, affinities, spread.</span>
+        </span>
+        <span class="ch-tag">Scheduling</span>
+      </a></li>
+    </ol>
+  </section>
+
+  <section class="toc__section">
+    <h3 class="toc__section-head"><span class="num">Part Three</span> Elasticity</h3>
+    <ol class="toc__list" style="list-style:none">
+      <li><a class="toc__entry" href="ch-07-karpenter.html">
+        <span class="ch-num">07</span>
+        <span>
+          <span class="ch-title">Cluster Scaling &mdash; Cluster Autoscaler &rarr; Karpenter</span>
+          <span class="ch-sub">Bin packing as a first-class operational concern.</span>
+        </span>
+        <span class="ch-tag redpin">Red Pin</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-08-keda.html">
+        <span class="ch-num">08</span>
+        <span>
+          <span class="ch-title">Workload Scaling &mdash; HPA &rarr; KEDA</span>
+          <span class="ch-sub">Scaling on Kafka lag, SQS depth, and cron.</span>
+        </span>
+        <span class="ch-tag redpin">Red Pin</span>
+      </a></li>
+    </ol>
+  </section>
+
+  <section class="toc__section">
+    <h3 class="toc__section-head"><span class="num">Part Four</span> Edges &amp; Identity</h3>
+    <ol class="toc__list" style="list-style:none">
+      <li><a class="toc__entry" href="ch-09-ingress-kong.html">
+        <span class="ch-num">09</span>
+        <span>
+          <span class="ch-title">Ingress, Gateway API, and Kong</span>
+          <span class="ch-sub">From a YAML to a real AWS load balancer.</span>
+        </span>
+        <span class="ch-tag redpin">Red Pin</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-10-kong-mesh.html">
+        <span class="ch-num">10</span>
+        <span>
+          <span class="ch-title">Service Mesh &mdash; Kong Mesh (Kuma)</span>
+          <span class="ch-sub">mTLS, traffic policy, and what mesh does <em>not</em> solve.</span>
+        </span>
+        <span class="ch-tag redpin">Red Pin</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-11-storage.html">
+        <span class="ch-num">11</span>
+        <span>
+          <span class="ch-title">Persistent State &mdash; CSI &amp; EBS</span>
+          <span class="ch-sub">StatefulSets, volume claim templates, and zone pinning.</span>
+        </span>
+        <span class="ch-tag">Storage</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-12-irsa-secrets.html">
+        <span class="ch-num">12</span>
+        <span>
+          <span class="ch-title">Identity &amp; Secrets &mdash; IRSA, External Secrets</span>
+          <span class="ch-sub">How a pod becomes an IAM principal.</span>
+        </span>
+        <span class="ch-tag redpin">Red Pin</span>
+      </a></li>
+    </ol>
+  </section>
+
+  <section class="toc__section">
+    <h3 class="toc__section-head"><span class="num">Part Five</span> Delivery &amp; Operation</h3>
+    <ol class="toc__list" style="list-style:none">
+      <li><a class="toc__entry" href="ch-13-helm-argocd.html">
+        <span class="ch-num">13</span>
+        <span>
+          <span class="ch-title">Helm, Kustomize, and ArgoCD</span>
+          <span class="ch-sub">Templating, releases, and pull-based GitOps.</span>
+        </span>
+        <span class="ch-tag redpin">Red Pin</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-14-observability.html">
+        <span class="ch-num">14</span>
+        <span>
+          <span class="ch-title">Observability &mdash; Logs, Metrics, Traces</span>
+          <span class="ch-sub">Coralogix, Dynatrace, Prometheus, and the daily kit.</span>
+        </span>
+        <span class="ch-tag redpin">Red Pin</span>
+      </a></li>
+      <li><a class="toc__entry" href="ch-15-day-2.html">
+        <span class="ch-num">15</span>
+        <span>
+          <span class="ch-title">Day-Two Operations</span>
+          <span class="ch-sub">EKS upgrades, drains, PDBs, and graceful shutdown.</span>
+        </span>
+        <span class="ch-tag">Operate</span>
+      </a></li>
+    </ol>
+  </section>
+
+  <section class="toc__section">
+    <h3 class="toc__section-head"><span class="num">Part Six</span> The Meta-Pattern</h3>
+    <ol class="toc__list" style="list-style:none">
+      <li><a class="toc__entry" href="ch-16-operators.html">
+        <span class="ch-num">16</span>
+        <span>
+          <span class="ch-title">CRDs &amp; the Operator Pattern</span>
+          <span class="ch-sub">Why every Red Pin tool above is an operator.</span>
+        </span>
+        <span class="ch-tag">Meta</span>
+      </a></li>
+    </ol>
+  </section>
+
+  <div style="margin-top:5rem;padding-top:2rem;border-top:1px solid var(--rule);font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-faint);display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+    <span>End of contents</span>
+    <span>Begin: <a href="ch-01-containers.html" style="color:var(--terra);text-decoration:none;">Chapter 01 &rarr;</a></span>
+  </div>
+
+</nav>
+
+</body>
+</html>

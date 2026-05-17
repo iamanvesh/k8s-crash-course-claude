@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.01 — The Container, Properly Understood</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="01">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 01 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <!-- chapter ladder (left rail) -->
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta">
+      <span class="num">Chapter 01</span><span class="dot"></span><span>Part One · Foundations</span>
+    </p>
+    <h1 class="chapter-title">The container,<br><em>properly</em> understood.</h1>
+    <p class="chapter-deck">A short, ruthless tour of the Linux primitives Docker hides &mdash; because Kubernetes does not hide them.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      You have used Docker. You have written a <code>Dockerfile</code>, run <code>docker compose up</code>,
+      and shipped images to a registry. That is enough to use Kubernetes badly. The aim of this short
+      chapter is to make sure that when later chapters say things like &ldquo;the kubelet asks
+      <em>containerd</em> to start a container with these namespaces&rdquo;, every word in that sentence is
+      load-bearing rather than incantation.
+    </p>
+
+    <h2>A container is not a thing</h2>
+
+    <p>
+      The most important piece of demystification: there is no <em>container</em> object in the Linux
+      kernel. Nothing in <code>/proc</code> tells you &ldquo;this is container 47.&rdquo; A container is a
+      <em>convention</em> &mdash; a normal process the kernel has been told to look at through several
+      pieces of frosted glass at once. Each pane of glass is an isolation primitive.
+    </p>
+
+    <p>
+      Two kernel features do almost all the work: <strong>namespaces</strong> (what the process is allowed
+      to see) and <strong>cgroups</strong> (what the process is allowed to consume). Everything else
+      &mdash; images, registries, the Docker CLI, Kubernetes itself &mdash; is plumbing on top.
+    </p>
+
+    <h3>Namespaces &mdash; the view</h3>
+
+    <p>
+      A namespace is a per-process opinion about what the system looks like. Linux has seven of them, and
+      a container typically gets its own copy of all of them at once:
+    </p>
+
+    <table>
+      <thead><tr><th>Namespace</th><th>What it isolates</th><th>Why you care</th></tr></thead>
+      <tbody>
+        <tr><td><code>pid</code></td><td>The process tree</td><td>Inside the container, your app is PID 1. Signal handling matters because of this.</td></tr>
+        <tr><td><code>net</code></td><td>Interfaces, routes, sockets, ports</td><td>Each container has its own <code>lo</code>, its own port space, its own iptables rules.</td></tr>
+        <tr><td><code>mnt</code></td><td>The mount table</td><td>This is what makes the image filesystem &ldquo;the&rdquo; filesystem.</td></tr>
+        <tr><td><code>uts</code></td><td>Hostname &amp; domain</td><td>Cosmetic, but real: <code>hostname</code> inside a pod returns the pod name.</td></tr>
+        <tr><td><code>ipc</code></td><td>SysV IPC, POSIX message queues</td><td>Mostly irrelevant unless you run legacy software.</td></tr>
+        <tr><td><code>user</code></td><td>UID/GID mappings</td><td>Lets a process be <code>root</code> inside the container and an unprivileged UID outside.</td></tr>
+        <tr><td><code>cgroup</code></td><td>The view of the cgroup tree itself</td><td>Stops the container from seeing its sibling containers' limits.</td></tr>
+      </tbody>
+    </table>
+
+    <p>
+      The Spring Boot service you are imagining inside the container is a perfectly ordinary JVM process
+      on the host. Run <code>ps -ef</code> on the host while the container is running and you will see it
+      with a normal PID like 18472. The container is not <em>where</em> the process lives; it is the
+      <em>perspective</em> the kernel gives it.
+    </p>
+
+    <aside class="callout callout--aside">
+      <p class="callout__label">Aside &mdash; PID 1 in a container</p>
+      <p>
+        On a regular Linux box, PID 1 is <code>init</code>, which reaps zombie children and forwards
+        signals sensibly. In a container, PID 1 is whatever you ran &mdash; often a JVM or a Node process
+        that was never written to be init. Two consequences: zombie processes can accumulate, and the
+        JVM may not respond to <code>SIGTERM</code> the way Kubernetes expects. This is why
+        production images often use <code>tini</code> or <code>dumb-init</code> as a one-page PID-1
+        shim, and why ENTRYPOINT vs CMD matters more than most people realise.
+      </p>
+    </aside>
+
+    <h3>cgroups &mdash; the leash</h3>
+
+    <p>
+      Where namespaces decide what a process can <em>see</em>, cgroups decide what it can <em>consume</em>.
+      A cgroup is a node in a tree, and any process inside that node is subject to limits on CPU, memory,
+      block-IO, network bandwidth (with the right controller), and a handful of others. Limits compose
+      down the tree.
+    </p>
+
+    <p>
+      Modern systems use cgroups v2, which gives you a single unified hierarchy under
+      <code>/sys/fs/cgroup</code>. When you set <code>resources.limits.memory: 512Mi</code> on a pod,
+      that number ends up as a value in <code>memory.max</code> in the pod's cgroup file. There is no
+      magic: the kernel is going to OOM-kill the process when it crosses that line.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; the JVM and cgroup memory</p>
+      <p>
+        Older JVMs (pre-Java 10) did not look at cgroup memory limits and would compute heap size from
+        the host's total RAM. On a 128 GB EC2 instance running a pod with a 1 GB memory limit, the JVM
+        would happily try to allocate a 32 GB heap and get OOM-killed instantly. Modern OpenJDK is
+        cgroup-aware by default, but you still need to think about heap sizing relative to the pod
+        limit, not the node. A pod with <code>limits.memory: 1Gi</code> and <code>-Xmx1g</code> is a
+        time bomb &mdash; non-heap memory (metaspace, threads, direct buffers) needs headroom.
+      </p>
+    </aside>
+
+    <h2>What the image actually is</h2>
+
+    <p>
+      An image is two things glued together: an <em>ordered stack of tar archives</em> (the layers) and
+      a <em>JSON manifest</em> that describes them, plus a tiny <em>config</em> blob that lists the
+      entrypoint, environment, default user, working directory, and so on. That is it. Every registry
+      &mdash; ECR, Docker Hub, GHCR &mdash; is just an HTTP server that knows how to serve content-addressed
+      blobs in this shape.
+    </p>
+
+    <p>
+      The shape is standardised by the <strong>OCI</strong> (Open Container Initiative). There is an
+      OCI <em>image</em> spec (what an image is on disk and in a registry) and an OCI <em>runtime</em>
+      spec (what a runtime must accept to actually start one). Docker, containerd, CRI-O, and Podman
+      all speak OCI. When somebody says &ldquo;OCI-compliant&rdquo;, they mean &ldquo;does not require Docker.&rdquo;
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 640 280" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Image layers">
+        <!-- layered stack on the left -->
+        <g transform="translate(20,40)">
+          <rect class="box" x="0" y="0" width="200" height="32" rx="2"/>
+          <text class="lbl" x="12" y="20">L4  COPY ./app.jar /app/</text>
+
+          <rect class="box" x="0" y="36" width="200" height="32" rx="2"/>
+          <text class="lbl" x="12" y="56">L3  RUN apt-get install jre</text>
+
+          <rect class="box" x="0" y="72" width="200" height="32" rx="2"/>
+          <text class="lbl" x="12" y="92">L2  apt update + curl</text>
+
+          <rect class="box" x="0" y="108" width="200" height="32" rx="2"/>
+          <text class="lbl" x="12" y="128">L1  ubuntu:22.04 rootfs</text>
+
+          <rect class="box-em" x="0" y="148" width="200" height="44" rx="2"/>
+          <text class="lbl" x="12" y="170" style="fill:var(--terra-deep)">CONFIG  entrypoint, env,</text>
+          <text class="lbl" x="12" y="184" style="fill:var(--terra-deep)">         user, workdir, ports</text>
+
+          <text class="lbl-em" x="-10" y="-12">image</text>
+        </g>
+
+        <!-- container view on the right -->
+        <g transform="translate(360,40)">
+          <rect class="box-em" x="0" y="0" width="240" height="180" rx="3"/>
+          <text class="lbl-em" x="0" y="-12">container at runtime</text>
+          <text class="lbl" x="14" y="26">overlay merged view:</text>
+          <text class="lbl" x="14" y="50">  /usr</text>
+          <text class="lbl" x="14" y="68">  /bin</text>
+          <text class="lbl" x="14" y="86">  /etc</text>
+          <text class="lbl" x="14" y="104">  /app/app.jar</text>
+          <text class="lbl" x="14" y="128" style="fill:var(--terra-deep)">+ upper writable layer</text>
+          <text class="lbl" x="14" y="146">  /tmp, /var/log/...</text>
+          <text class="lbl" x="14" y="168" style="font-style:italic">discarded at stop</text>
+        </g>
+
+        <!-- arrow -->
+        <path class="arr-em" d="M 230 130 Q 290 130 350 130" />
+        <polygon points="356,130 346,125 346,135" fill="var(--terra)"/>
+        <text class="lbl" x="252" y="120">overlayfs mount</text>
+      </svg>
+      <figcaption><span class="label">Fig. 01.1</span><span>Image layers are read-only; container adds one writable layer on top via overlayfs.</span></figcaption>
+    </figure>
+
+    <p>
+      Layers are addressed by the SHA-256 of their content. This means two images that share a layer
+      &mdash; say, both based on <code>eclipse-temurin:21-jre-jammy</code> &mdash; really do share that
+      layer on disk and over the wire. The registry deduplicates; the host node deduplicates. Your 200&nbsp;MB
+      Spring Boot image only ships the ~20&nbsp;MB diff above the JRE.
+    </p>
+
+    <h3>The runtime stack you will hear about</h3>
+
+    <p>
+      Kubernetes does not run Docker. It used to know how, but the dependency was removed in 1.24. Today,
+      on EKS, what runs on each node is roughly this:
+    </p>
+
+    <ul>
+      <li><strong>kubelet</strong> &mdash; the Kubernetes agent on the node. Talks <em>CRI</em> (Container Runtime Interface, a gRPC API) downwards.</li>
+      <li><strong>containerd</strong> &mdash; a daemon that owns image pulls, snapshots, and container lifecycle. Implements CRI.</li>
+      <li><strong>runc</strong> &mdash; a tiny binary that does the actual <code>clone()</code>, namespace setup, cgroup attach, and <code>exec</code>. Implements the OCI runtime spec.</li>
+    </ul>
+
+    <p>
+      The chain is: kubelet &rarr; containerd &rarr; runc &rarr; Linux kernel. Docker the daemon used to
+      sit between kubelet and containerd, doing extra bookkeeping nobody needed in the K8s case. Removing
+      it was uneventful for almost everyone.
+    </p>
+
+    <h2>What containers are <em>not</em></h2>
+
+    <p>
+      A container is not a VM. The kernel is shared with the host. A container that breaks out of its
+      namespace boundary (a CVE in runc, a misconfigured <code>--privileged</code> flag, a hostPath mount
+      pointing somewhere stupid) can compromise the host directly. This is why production clusters care
+      about <em>pod security</em> settings, why <code>privileged: true</code> is not a default, and why
+      Fargate exists as an option &mdash; Fargate runs each pod inside a small Firecracker microVM, paying
+      latency to get a real hypervisor boundary.
+    </p>
+
+    <p>
+      A container is also not a unit of deployment in Kubernetes. The unit is a <em>pod</em>, which is
+      one or more containers sharing the same network and IPC namespace. We will get into why that
+      indirection exists when we discuss sidecars.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Your Spring Boot services are packaged as OCI images, almost certainly based on a Temurin or
+        Amazon Corretto JRE base, pushed to ECR in eu-west-2, and pulled by EKS nodes via the
+        <strong>ecr-credential-provider</strong> kubelet plugin. The pull uses the node's instance-profile
+        IAM role to authenticate &mdash; not your pod's IRSA role. ECR pull failures almost always trace
+        back to the node IAM role missing <code>ecr:GetAuthorizationToken</code>, not to the pod's
+        permissions. Worth remembering when you see <code>ImagePullBackOff</code>.
+      </p>
+    </aside>
+
+    <h2>The minimum you need to carry forward</h2>
+
+    <ol>
+      <li>A container is a normal process the kernel views through namespaces and constrains via cgroups.</li>
+      <li>An image is a stack of content-addressed layers plus a config blob, standardised by the OCI.</li>
+      <li>On a K8s node, <code>kubelet &rarr; containerd &rarr; runc</code> is the chain. Docker is no longer involved.</li>
+      <li>Container isolation is much weaker than VM isolation. Trust boundaries should reflect that.</li>
+      <li>The JVM-in-container has its own ergonomic quirks &mdash; signal handling and memory sizing being the two that bite.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        Pick any service image and inspect its layers with <code>docker image inspect</code> or, better,
+        <code>dive</code> (an open-source viewer). Compare two services from your team that share a base
+        &mdash; you should see identical lower-layer hashes. Then run a small container with
+        <code>docker run --rm -it alpine sh</code>, do <code>cat /proc/self/cgroup</code> inside and the
+        same on the host. Different views, same kernel.
+      </p>
+    </aside>
+
+    <!-- footer nav -->
+    <nav class="chapter-foot">
+      <a class="chapter-foot__back" href="index.html">&larr; Contents</a>
+      <a href="index.html" style="visibility:hidden"></a>
+      <a class="chapter-foot__next" href="ch-02-why-k8s.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Why Kubernetes Exists</div>
+      </a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

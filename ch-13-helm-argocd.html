@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.13 — Helm, Kustomize, ArgoCD</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="13">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 13 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 13</span><span class="dot"></span><span>Part Five · Delivery &amp; Operation <span class="tag tag--redpin">Red Pin</span></span></p>
+    <h1 class="chapter-title">Helm, Kustomize,<br>and <em>ArgoCD</em>.</h1>
+    <p class="chapter-deck">Templating, releases, and pull-based GitOps &mdash; the three layers between &ldquo;a service exists in Git&rdquo; and &ldquo;a service is running in the cluster.&rdquo;</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      Three tools, two concerns. Helm and Kustomize answer &ldquo;how do I parameterise a set of
+      manifests for different environments?&rdquo; ArgoCD answers &ldquo;how do I get those
+      manifests applied to a cluster reliably from Git, and detect when reality drifts?&rdquo;
+      The choice of Helm vs Kustomize is a taste call; the choice of ArgoCD vs nothing is a
+      consequential one.
+    </p>
+
+    <h2>Why templating exists</h2>
+
+    <p>
+      A Deployment manifest is mostly the same across environments. A handful of values differ: the
+      image tag, the replica count, environment-specific ConfigMap values, perhaps the ingress
+      host. A naive solution &mdash; one folder per environment with duplicated manifests &mdash;
+      doesn't scale past three environments. You drift. The five copies of the same Deployment
+      diverge in subtle ways across staging, prod-eu, prod-us, dr, and dev. Production deploys turn
+      into a manual diff exercise.
+    </p>
+
+    <p>
+      Two reasonable answers emerged. Helm puts the variable parts into a template language and the
+      values into a YAML file per environment. Kustomize keeps the base as concrete YAML and
+      describes overlays as <em>patches</em> on top.
+    </p>
+
+    <h2>Helm in one page</h2>
+
+    <p>
+      A <strong>chart</strong> is a directory: <code>Chart.yaml</code> (metadata),
+      <code>values.yaml</code> (defaults), and <code>templates/*.yaml</code> (Go-templated
+      manifests). A <strong>release</strong> is an instance of the chart deployed to a cluster with
+      a specific values override. The CLI is the consumer:
+    </p>
+
+    <pre class="code"><span class="prompt">$</span> helm install payments ./charts/payments \
+  -f values/eu-west-2/prod.yaml \
+  --namespace payments --create-namespace</pre>
+
+    <p>
+      A chart looks like this:
+    </p>
+
+    <pre class="code"><span class="filename">charts/payments/templates/deployment.yaml</span><span class="k">apiVersion</span>: apps/v1
+<span class="k">kind</span>: Deployment
+<span class="k">metadata</span>:
+  <span class="k">name</span>: <span class="n">{{ .Release.Name }}</span>
+  <span class="k">labels</span>:
+    <span class="k">app.kubernetes.io/name</span>: <span class="n">{{ .Release.Name }}</span>
+    <span class="k">app.kubernetes.io/version</span>: <span class="n">{{ .Chart.AppVersion }}</span>
+<span class="k">spec</span>:
+  <span class="k">replicas</span>: <span class="n">{{ .Values.replicaCount }}</span>
+  <span class="k">selector</span>:
+    <span class="k">matchLabels</span>: { app: <span class="n">{{ .Release.Name }}</span> }
+  <span class="k">template</span>:
+    <span class="k">metadata</span>:
+      <span class="k">labels</span>: { app: <span class="n">{{ .Release.Name }}</span> }
+    <span class="k">spec</span>:
+      <span class="k">serviceAccountName</span>: <span class="n">{{ .Release.Name }}</span>
+      <span class="k">containers</span>:
+        - <span class="k">name</span>: app
+          <span class="k">image</span>: <span class="s">"{{ .Values.image.repository }}:{{ .Values.image.tag }}"</span>
+          <span class="k">resources</span>: <span class="n">{{ toYaml .Values.resources | nindent 12 }}</span></pre>
+
+    <p>
+      And the per-environment values:
+    </p>
+
+    <pre class="code"><span class="filename">values/eu-west-2/prod.yaml</span><span class="k">image</span>:
+  <span class="k">repository</span>: <span class="s">123456789012.dkr.ecr.eu-west-2.amazonaws.com/payments</span>
+  <span class="k">tag</span>: <span class="s">"1.4.2"</span>
+<span class="k">replicaCount</span>: 6
+<span class="k">resources</span>:
+  <span class="k">requests</span>: { <span class="k">cpu</span>: 500m, <span class="k">memory</span>: 1Gi }
+  <span class="k">limits</span>:   { <span class="k">cpu</span>: 2,    <span class="k">memory</span>: 1Gi }</pre>
+
+    <p>
+      Helm's runtime model has two persistent ideas:
+    </p>
+
+    <ul>
+      <li><strong>The release.</strong> Helm stores release metadata as a Kubernetes Secret named
+        <code>sh.helm.release.v1.&lt;release&gt;.&lt;rev&gt;</code> in the target namespace. It
+        records what manifests were applied, what values were used, and the rev number. You can
+        <code>helm history</code> and <code>helm rollback</code> against this.</li>
+      <li><strong>Hooks.</strong> Templates can declare lifecycle hooks (<code>pre-install</code>,
+        <code>post-upgrade</code>, etc.) which Helm runs as Jobs at the appropriate point. Database
+        migrations are a common use.</li>
+    </ul>
+
+    <h3>What Helm is bad at</h3>
+
+    <ul>
+      <li>The template language. Go templates layered on top of YAML produce a language with two
+        sets of quoting rules, two sets of whitespace semantics, and many small papercuts. The
+        <code>indent</code> / <code>nindent</code> helpers exist because of it.</li>
+      <li>Composability with another chart that you didn't write. Overriding a single field deep
+        in a third-party chart requires a values structure the chart author exposed, or a fork.</li>
+      <li>Programmatic safety. You can write a chart that produces invalid YAML and only discover
+        it at apply time.</li>
+    </ul>
+
+    <h2>Kustomize in one page</h2>
+
+    <p>
+      Kustomize takes the opposite tack: <em>no templates</em>. Manifests are concrete YAML.
+      Variation is expressed as <em>overlays</em> that patch the base.
+    </p>
+
+    <pre class="code"><span class="filename">base/kustomization.yaml</span><span class="k">resources</span>:
+  - deployment.yaml
+  - service.yaml
+  - serviceaccount.yaml
+
+<span class="filename">overlays/prod/kustomization.yaml</span><span class="k">resources</span>:
+  - ../../base
+<span class="k">images</span>:
+  - <span class="k">name</span>: payments
+    <span class="k">newTag</span>: "1.4.2"
+<span class="k">replicas</span>:
+  - <span class="k">name</span>: payments
+    <span class="k">count</span>: 6
+<span class="k">patches</span>:
+  - <span class="k">path</span>: prod-resources.patch.yaml
+    <span class="k">target</span>: { <span class="k">kind</span>: Deployment, <span class="k">name</span>: payments }</pre>
+
+    <p>
+      Then <code>kustomize build overlays/prod | kubectl apply -f -</code>. The output is plain
+      YAML; what you see in <code>kustomize build</code> is what hits the cluster.
+    </p>
+
+    <h3>The trade</h3>
+
+    <p>
+      Kustomize is more debuggable (no template language; the rendered output is your source of
+      truth at apply time) and worse at large parameter sweeps (you end up writing a lot of small
+      patch files). Helm is better at packaging for distribution (charts are versioned artifacts;
+      there are public chart repositories) and worse at one-off &ldquo;just change this one field
+      in this one place.&rdquo;
+    </p>
+
+    <p>
+      <code>kubectl apply -k</code> has built-in Kustomize support, no separate tool needed.
+      Helm requires the <code>helm</code> CLI but ArgoCD knows how to render Helm charts itself
+      &mdash; you don't need <code>helm install</code> to deploy a Helm chart via Argo.
+    </p>
+
+    <p>
+      Most large organisations end up with both: Helm charts for templates they consume from third
+      parties (Karpenter, KEDA, the EBS CSI driver are all distributed as Helm charts), and
+      Kustomize for the application-level manifests they own. Red Pin's pattern is most likely
+      heavy on Helm because the ecosystem they build on is Helm-native.
+    </p>
+
+    <h2>ArgoCD &mdash; the rest of the system</h2>
+
+    <p>
+      Neither Helm nor Kustomize answer: <em>when</em> does the cluster reconcile to match what's
+      in Git? Who applies the manifest? What happens if somebody edits a Deployment by hand? What
+      happens if the apply fails halfway?
+    </p>
+
+    <p>
+      ArgoCD's answer is <em>continuous reconciliation from Git</em>. You install Argo into the
+      cluster as an operator. You point it at a Git repo. It periodically pulls the repo, renders
+      the manifests (running Helm or Kustomize as needed), diffs against the live cluster, and
+      either reports the diff (manual sync) or applies it (auto sync). If a human changes the
+      cluster out of band, Argo notices and either reverts the change or flags it as drift.
+    </p>
+
+    <p>
+      This is the <em>pull-based</em> half of &ldquo;pull-based GitOps&rdquo;: Argo running inside
+      the cluster fetches the desired state, instead of CI running outside the cluster pushing it
+      in. The implications are:
+    </p>
+
+    <ul>
+      <li>The cluster credentials don't have to be exported to CI. CI's job ends at &ldquo;commit a
+        new image tag to the manifests repo.&rdquo;</li>
+      <li>Drift detection is continuous. Anything that mutates the cluster outside Git is visible.</li>
+      <li>Rollback is &ldquo;revert the Git commit.&rdquo;</li>
+    </ul>
+
+    <h2>The Application CRD &mdash; the unit of Argo</h2>
+
+    <pre class="code"><span class="filename">an ArgoCD Application pointing at the payments Helm chart</span><span class="k">apiVersion</span>: argoproj.io/v1alpha1
+<span class="k">kind</span>: Application
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments
+  <span class="k">namespace</span>: argocd
+<span class="k">spec</span>:
+  <span class="k">project</span>: default
+  <span class="k">source</span>:
+    <span class="k">repoURL</span>: <span class="s">https://github.com/redpin/k8s-manifests</span>
+    <span class="k">targetRevision</span>: main
+    <span class="k">path</span>: services/payments
+    <span class="k">helm</span>:
+      <span class="k">valueFiles</span>: [ values/eu-west-2/prod.yaml ]
+  <span class="k">destination</span>:
+    <span class="k">server</span>: <span class="s">https://kubernetes.default.svc</span>
+    <span class="k">namespace</span>: payments
+  <span class="k">syncPolicy</span>:
+    <span class="k">automated</span>:
+      <span class="k">prune</span>: <span class="s">true</span>     <span class="c"># delete resources removed from Git</span>
+      <span class="k">selfHeal</span>: <span class="s">true</span>  <span class="c"># revert manual cluster changes</span>
+    <span class="k">syncOptions</span>:
+      - CreateNamespace=true
+      - ServerSideApply=true</pre>
+
+    <p>
+      Argo's controller watches Application objects. For each one, it:
+    </p>
+
+    <ol>
+      <li>Pulls the Git repo at the target revision.</li>
+      <li>Renders the manifests via Helm/Kustomize/plain YAML/Jsonnet/whatever.</li>
+      <li>Compares the rendered set against the live state in the destination cluster + namespace.</li>
+      <li>If different and auto-sync is on (or a human clicks Sync), applies the diff via the API
+        server with server-side apply.</li>
+      <li>Reports status: Synced / OutOfSync / Healthy / Degraded.</li>
+    </ol>
+
+    <p>
+      The Argo UI is genuinely good &mdash; it shows the live application graph (Deployment &rarr;
+      ReplicaSet &rarr; Pod, plus Services, Ingresses, etc.) with health indicators on each. For
+      backend developers used to dashboards, it's the most legible &ldquo;what's deployed&rdquo;
+      view in the platform.
+    </p>
+
+    <h3>Sync waves &mdash; ordering across resources</h3>
+
+    <p>
+      A common need: apply CRDs before the controller that uses them, or run a DB migration job
+      before scaling up the new app version. Argo supports this via annotations:
+    </p>
+
+    <pre class="code"><span class="k">metadata</span>:
+  <span class="k">annotations</span>:
+    <span class="k">argocd.argoproj.io/sync-wave</span>: <span class="s">"-1"</span>          <span class="c"># earlier waves apply first</span>
+    <span class="k">argocd.argoproj.io/hook</span>: PreSync                <span class="c"># or Sync, PostSync, SyncFail</span></pre>
+
+    <p>
+      Waves run in ascending order; within a wave, resources apply in parallel. Useful for
+      bootstrapping (CRDs at wave -2, operators at -1, app workloads at 0).
+    </p>
+
+    <h2>App-of-apps and ApplicationSet</h2>
+
+    <p>
+      Argo manages many Applications. To avoid hand-managing them all, two patterns:
+    </p>
+
+    <ul>
+      <li><strong>App-of-apps.</strong> One Application points at a directory in Git that contains
+        other Application manifests. Argo applies the parent, which creates the children. A common
+        bootstrap pattern.</li>
+      <li><strong>ApplicationSet.</strong> A CRD that generates Applications from a generator: a
+        list, a Git-directory scanner, a cluster generator (one Application per registered
+        cluster), an SCM generator (one per repository matching a pattern). The way to manage 40
+        services across 4 environments without writing 160 Application manifests.</li>
+    </ul>
+
+    <pre class="code"><span class="filename">ApplicationSet: every directory under services/ becomes an app</span><span class="k">apiVersion</span>: argoproj.io/v1alpha1
+<span class="k">kind</span>: ApplicationSet
+<span class="k">metadata</span>: { <span class="k">name</span>: services-eu-prod, <span class="k">namespace</span>: argocd }
+<span class="k">spec</span>:
+  <span class="k">generators</span>:
+    - <span class="k">git</span>:
+        <span class="k">repoURL</span>: <span class="s">https://github.com/redpin/k8s-manifests</span>
+        <span class="k">revision</span>: main
+        <span class="k">directories</span>:
+          - { <span class="k">path</span>: services/* }
+  <span class="k">template</span>:
+    <span class="k">metadata</span>:
+      <span class="k">name</span>: <span class="s">"{{ path.basename }}-eu-prod"</span>
+    <span class="k">spec</span>:
+      <span class="k">project</span>: default
+      <span class="k">source</span>:
+        <span class="k">repoURL</span>: <span class="s">https://github.com/redpin/k8s-manifests</span>
+        <span class="k">targetRevision</span>: main
+        <span class="k">path</span>: <span class="s">"{{ path }}"</span>
+        <span class="k">helm</span>:
+          <span class="k">valueFiles</span>: [ "values/eu-west-2/prod.yaml" ]
+      <span class="k">destination</span>: { <span class="k">server</span>: <span class="s">https://kubernetes.default.svc</span>, <span class="k">namespace</span>: <span class="s">"{{ path.basename }}"</span> }
+      <span class="k">syncPolicy</span>: { <span class="k">automated</span>: { <span class="k">prune</span>: <span class="s">true</span>, <span class="k">selfHeal</span>: <span class="s">true</span> } }</pre>
+
+    <p>
+      Add a folder under <code>services/</code>; Argo creates the Application; the app deploys. Add
+      twenty; Argo creates twenty.
+    </p>
+
+    <h2>The GitOps flow at Red Pin, end to end</h2>
+
+    <p>
+      Stitching this with the rest of the platform:
+    </p>
+
+    <ol>
+      <li>Developer pushes code to the <code>payments</code> service repo.</li>
+      <li>CI builds an OCI image, tags it <code>payments:1.4.3</code>, pushes to ECR.</li>
+      <li>CI either (a) commits a values.yaml change in the manifests repo bumping
+        <code>image.tag</code> to <code>1.4.3</code>, or (b) creates a PR doing so for approval.</li>
+      <li>Manifests repo receives the commit. Argo's repo-server polls and notices the new
+        revision.</li>
+      <li>Argo renders the chart, diffs against live, applies the new Deployment spec.</li>
+      <li>The Deployment controller rolls; new ReplicaSet creates pods at <code>1.4.3</code>;
+        readiness; old ReplicaSet scales down. The reconcile loop you understand from chapter 3.</li>
+      <li>Argo marks the Application Synced and Healthy. A bot in Slack pings the channel because
+        the Argo project has a notification webhook.</li>
+    </ol>
+
+    <p>
+      CI's job ended at step 3. Argo did everything in 4&ndash;7. CI never had cluster credentials.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; CRDs and the &ldquo;application is OutOfSync after every restart&rdquo;</p>
+      <p>
+        Some operators inject fields into your resources after creation (Kuma mesh adds annotations,
+        mutating webhooks add init containers, the AWS LB Controller modifies Ingress
+        <code>status</code>). Argo will see these as drift unless you teach it to ignore them.
+        <code>spec.ignoreDifferences</code> on the Application lets you whitelist JSON paths that
+        Argo should not consider when computing diff. Tuning these is one of the small ongoing
+        costs of running Argo at a real org.
+      </p>
+    </aside>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; auto-sync with prune is sharper than people expect</p>
+      <p>
+        <code>prune: true</code> means &ldquo;if a resource exists in the cluster but not in Git,
+        delete it.&rdquo; A misconfigured Application with too narrow a Git path can delete a
+        running production Deployment in seconds. Production Applications typically pair
+        <code>automated</code> with <code>prune: false</code> initially, or use
+        <code>SyncPolicy.syncOptions: PrunePropagationPolicy=foreground</code> and rely on
+        manual approval for delete operations. Worth understanding before you write your first one.
+      </p>
+    </aside>
+
+    <h2>What ArgoCD does not solve</h2>
+
+    <ul>
+      <li><strong>Image building.</strong> Argo doesn't build images. CI still does. Argo deploys
+        manifests that reference images.</li>
+      <li><strong>Promotion across environments.</strong> &ldquo;Promote staging to prod&rdquo; is a
+        Git operation Argo notices. The promotion logic &mdash; who approves, what gating, how
+        the PR is made &mdash; lives in your CI / GitHub workflows / Argo Rollouts.</li>
+      <li><strong>Canary / progressive delivery.</strong> Argo Rollouts (a sister project) handles
+        canaries with traffic splits and analysis. The base Argo Application controller deploys
+        all-at-once subject to the Deployment's own rolling-update behaviour.</li>
+    </ul>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Expect a layout like: one Git repo (or a monorepo) holding manifests and Helm value files
+        per service per environment. ArgoCD running in its own namespace, with an ApplicationSet
+        per environment that scans the manifests repo and creates one Application per service. CI
+        only commits new image tags &mdash; it never touches the cluster directly. Argo's UI is the
+        deploy dashboard. The forty-repo audit you did almost certainly traced application repos
+        with CI that ends at &ldquo;push image, bump tag in manifests repo&rdquo;; Argo is what
+        closes that loop into running pods.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 14</h2>
+
+    <ol>
+      <li>Helm: templated charts + values + releases. Good packaging, awkward template language.</li>
+      <li>Kustomize: concrete base + overlay patches. Good for what you own, less good for what you
+        consume.</li>
+      <li>ArgoCD: pull-based reconciliation of cluster state from Git. Application is the unit.
+        ApplicationSet generates Applications at scale.</li>
+      <li>Drift is detectable; self-heal is configurable; prune is sharper than it sounds.</li>
+      <li>CI's job is to produce images and update Git. Cluster mutations are Argo's job.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        If you have Argo running on non-prod, port-forward to its UI:
+        <code>kubectl port-forward svc/argocd-server -n argocd 8080:443</code>. Browse one
+        Application: see the resource graph, the diff (if any), the recent sync history.
+        Then look at <code>kubectl get applications -n argocd -o yaml</code> for that same app
+        &mdash; the YAML is what the UI is showing. The CRD is the source of truth; the UI is a
+        polished read of it.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-12-irsa-secrets.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Identity &amp; Secrets &mdash; IRSA, External Secrets</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-14-observability.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Observability &mdash; Logs, Metrics, Traces</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

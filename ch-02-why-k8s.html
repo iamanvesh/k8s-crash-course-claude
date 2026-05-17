@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.02 — Why Kubernetes Exists</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="02">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 02 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 02</span><span class="dot"></span><span>Part One · Foundations</span></p>
+    <h1 class="chapter-title">Why Kubernetes <em>exists</em>.</h1>
+    <p class="chapter-deck">A problem statement, not a marketing pitch &mdash; written for someone who has already built distributed systems by hand.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      You can run containers without Kubernetes. You did. <code>docker compose up</code> on a VPS is a
+      perfectly reasonable architecture for many real workloads &mdash; including, judging by 1timelink,
+      ones in production. The question is not whether containers need orchestration; the question is
+      what kind of orchestration, and at what scale of fleet, becomes unmanageable without something
+      bigger.
+    </p>
+
+    <h2>The Compose model and where it breaks</h2>
+
+    <p>
+      Compose is single-host orchestration. You describe a topology of containers in YAML, you run one
+      command, Docker reads the YAML and reconciles the host to match. It works because <em>the host</em>
+      is the universe. There is one machine. Network is the host's bridge. Volumes are the host's disk.
+      Failures are observed locally and restarted locally.
+    </p>
+
+    <p>
+      The model breaks at the second machine. Suddenly you have to answer questions the host could
+      previously answer for you:
+    </p>
+
+    <ul>
+      <li>Which host runs which container? (A scheduler.)</li>
+      <li>If a host dies, where do its containers move? (A controller that watches health.)</li>
+      <li>How does container A on host 1 reach container B on host 4 by name? (Cluster DNS plus an overlay or routable network.)</li>
+      <li>How does external traffic find any of them given that they move? (A load balancer with dynamic membership.)</li>
+      <li>Where is configuration kept so a new host can come up and know what to run? (A shared, consistent store.)</li>
+      <li>How do you ship a new image without taking the service down? (A rolling update controller.)</li>
+      <li>What happens when two operators push conflicting changes? (A single source of truth with optimistic concurrency.)</li>
+    </ul>
+
+    <p>
+      Every one of those is a problem people have solved bespoke for one team and lived to regret. The
+      proposition of an orchestrator is that someone else solved them all in one consistent system, and
+      you adopt their consistency at the cost of their abstractions.
+    </p>
+
+    <h3>Swarm, briefly &mdash; and why it lost</h3>
+
+    <p>
+      Docker Swarm is multi-host Compose. It used the same YAML shape and added a scheduler, gossip-based
+      service discovery, and a routing mesh. It worked. For small fleets it still works. It is also
+      essentially abandoned: Docker stopped investing seriously around 2019, and the ecosystem &mdash;
+      monitoring, ingress controllers, storage drivers, secrets stores, CI tooling &mdash; settled on
+      Kubernetes.
+    </p>
+
+    <p>
+      It is worth understanding <em>why</em> Kubernetes won, because the win was not on technical merit
+      alone &mdash; Swarm was easier to operate at small scale and arguably had a cleaner mental model.
+      Kubernetes won on <strong>extensibility</strong>. The same API that lets you create a Pod also lets
+      you create a <em>new resource type</em>. The platform is extensible by the same mechanism it uses
+      to do its own job. Swarm had no equivalent, and so the ecosystem could not build on it without
+      becoming a fork of it.
+    </p>
+
+    <h2>The central idea: declarative state &amp; the reconcile loop</h2>
+
+    <p>
+      The shape of every interaction with Kubernetes is the same: you write down the state you want,
+      you submit it, and a controller somewhere notices the gap between &ldquo;what is&rdquo; and
+      &ldquo;what should be&rdquo; and tries to close it. Forever. There is no install step that
+      finishes. There is no deploy command that completes. There is the API and there are controllers,
+      and they tick.
+    </p>
+
+    <blockquote>
+      Kubernetes is a distributed database with a side hustle in container scheduling.
+      <cite>&mdash; widely attributed to Kelsey Hightower</cite>
+    </blockquote>
+
+    <p>
+      This sounds like a quip; it is a precise description. <code>etcd</code> is the database. The API
+      server is the only thing that talks to it. Every other component &mdash; the scheduler, the
+      controllers, the kubelets on every node &mdash; is just a client that <em>watches</em> the database
+      for changes relevant to it and acts. We will spend the next chapter inside this loop.
+    </p>
+
+    <h3>What &ldquo;declarative&rdquo; actually buys you</h3>
+
+    <p>
+      Three things, in increasing order of importance.
+    </p>
+
+    <ol>
+      <li>
+        <strong>Idempotence.</strong> Applying the same manifest twice gives the same result.
+        Applying it 400 times by accident still gives the same result. There is no notion of &ldquo;run this
+        deploy script.&rdquo; The script is the spec; submitting it is cheap; reconciliation is the operation.
+      </li>
+      <li>
+        <strong>Convergence.</strong> Failures are normal. A node dies; the controller notices the pods
+        that lived there are missing relative to the desired replica count; it schedules new ones. You
+        do not write code for this. You declared the count; the convergence is the controller's job.
+      </li>
+      <li>
+        <strong>Composition.</strong> Higher-level controllers are written in terms of lower-level ones.
+        A Deployment is a controller that creates ReplicaSets. A ReplicaSet is a controller that creates
+        Pods. The kubelet is a controller that turns Pod specs into actual containers. Each layer trusts
+        the layer below to keep its piece converged. This is the same mechanism that makes Helm,
+        Argo, Karpenter, KEDA, cert-manager, and your own future custom controllers fit naturally
+        instead of fighting the platform.
+      </li>
+    </ol>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 640 240" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Declarative vs imperative">
+        <!-- imperative side -->
+        <g transform="translate(20,30)">
+          <text class="lbl-em" x="0" y="0">imperative (compose / scripts)</text>
+          <rect class="box" x="0" y="14" width="260" height="38" rx="2"/>
+          <text class="lbl" x="12" y="38">step 1 → pull image</text>
+          <rect class="box" x="0" y="58" width="260" height="38" rx="2"/>
+          <text class="lbl" x="12" y="82">step 2 → start container</text>
+          <rect class="box" x="0" y="102" width="260" height="38" rx="2"/>
+          <text class="lbl" x="12" y="126">step 3 → restart if it died (?)</text>
+          <rect class="box" x="0" y="146" width="260" height="38" rx="2"/>
+          <text class="lbl" x="12" y="170">step 4 → roll back if step 3 fails (?)</text>
+          <text class="lbl" x="0" y="206" style="font-style:italic;fill:var(--ink-faint)">you wrote the convergence</text>
+        </g>
+
+        <!-- declarative side -->
+        <g transform="translate(360,30)">
+          <text class="lbl-em" x="0" y="0">declarative (kubernetes)</text>
+          <rect class="box-em" x="0" y="14" width="260" height="66" rx="2"/>
+          <text class="lbl" x="12" y="36">desired: { replicas: 3,</text>
+          <text class="lbl" x="12" y="54">           image: app:1.2 }</text>
+          <text class="lbl" x="12" y="72" style="fill:var(--terra-deep);font-style:italic">submit once</text>
+
+          <rect class="box" x="0" y="96" width="260" height="84" rx="2"/>
+          <text class="lbl" x="12" y="118">controller observes:</text>
+          <text class="lbl" x="12" y="138"> current ≠ desired</text>
+          <text class="lbl" x="12" y="158"> → adjust → observe → ...</text>
+          <text class="lbl" x="12" y="174" style="fill:var(--ink-faint);font-style:italic">forever</text>
+
+          <text class="lbl" x="0" y="206" style="font-style:italic;fill:var(--terra-deep)">controller IS the convergence</text>
+        </g>
+      </svg>
+      <figcaption><span class="label">Fig. 02.1</span><span>The difference is where the convergence logic lives.</span></figcaption>
+    </figure>
+
+    <h2>The API is the product</h2>
+
+    <p>
+      A useful framing: Kubernetes is not a piece of software you install. Kubernetes is an
+      <em>API contract</em>, and the software (kubelet, scheduler, controllers) is an implementation of
+      that contract. EKS, GKE, AKS, k3s, OpenShift, and kind are all different implementations of the
+      same contract. Your manifests are portable in the same way SQL is portable: theoretically yes,
+      practically with caveats.
+    </p>
+
+    <p>
+      The reason this matters: when you write a <code>Deployment</code>, you are not talking to a node
+      or a container runtime. You are POSTing to <code>kube-apiserver</code>, which validates the
+      payload against an OpenAPI schema, persists it in etcd, and returns. That is the entire write
+      path. Everything else &mdash; pods being scheduled, images being pulled, traffic being routed
+      &mdash; happens asynchronously as controllers notice the new object.
+    </p>
+
+    <p>
+      This decoupling is also why <code>kubectl apply</code> returns instantly even when the cluster is
+      on fire. The apply succeeded in the sense that etcd accepted the new desired state. Whether the
+      cluster can <em>reach</em> that state is a separate question that you have to inspect by reading
+      the status fields of the resulting objects. The number of incidents that turn out to be
+      &ldquo;the apply succeeded so we assumed the deploy succeeded&rdquo; is, in the author's experience,
+      not zero.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; apply success ≠ deploy success</p>
+      <p>
+        <code>kubectl apply -f deploy.yaml</code> says <code>deployment.apps/payments configured</code>.
+        That is a statement about etcd, not about pods. If the new image fails to pull, your old pods
+        keep running and the new ReplicaSet sits at zero ready replicas. The deploy is <em>broken</em>
+        but the apply is <em>successful</em>. Watch <code>kubectl rollout status</code> or rely on Argo to
+        surface this; do not trust the apply exit code.
+      </p>
+    </aside>
+
+    <h2>What Kubernetes is not</h2>
+
+    <p>
+      Because the ecosystem oversells, it is worth being explicit about what is <em>not</em> in the box.
+    </p>
+
+    <ul>
+      <li><strong>Not a PaaS.</strong> There is no <code>git push</code> story. You build images
+        yourself; you push them yourself; you write manifests yourself. Everything from
+        Heroku-on-top-of-K8s exists, but it is layers above the platform.</li>
+      <li><strong>Not a CI system.</strong> Argo Workflows, Tekton, and Jenkins-on-K8s exist but
+        Kubernetes itself has no opinion about how images come to exist.</li>
+      <li><strong>Not a service mesh.</strong> The cluster has primitive networking. mTLS, retries,
+        traffic splitting, and circuit breakers come from a separate system (chapter 10).</li>
+      <li><strong>Not a secrets manager.</strong> The Secret object is base64, stored in etcd, with
+        encryption-at-rest only if you configure it. Real secrets management is external (chapter 12).</li>
+      <li><strong>Not a database supervisor.</strong> It can run a Postgres, but the operational
+        knowledge to run that Postgres safely is yours or comes from an operator. At Red Pin, Aurora
+        Postgres lives outside the cluster precisely for this reason.</li>
+      <li><strong>Not an autoscaler &mdash; not really.</strong> The built-in HPA scales pods on CPU and
+        memory. Anything else (Kafka lag, SQS depth, schedules) requires KEDA. Node scaling requires
+        Cluster Autoscaler or Karpenter. These are <em>add-ons</em>, not core.</li>
+    </ul>
+
+    <p>
+      This negative space is where every modern Kubernetes platform team spends its time: choosing what
+      to bolt on, configuring the bolts, keeping the bolts upgraded. The ecosystem is the work.
+    </p>
+
+    <h2>An honest list of pain points</h2>
+
+    <p>
+      Because nothing in this manual is going to pretend otherwise:
+    </p>
+
+    <ul>
+      <li>YAML is a poor configuration language. Indentation matters; strings are sometimes parsed as
+        booleans (<code>on: yes</code> means something unintended); types are inferred. Tooling helps
+        but does not fix it.</li>
+      <li>The error model is &ldquo;eventually consistent failure.&rdquo; A bad config can manifest five
+        minutes later when a controller next syncs. The audit trail is not always obvious.</li>
+      <li>The diff between manifests and live state is non-trivial. <code>kubectl diff</code> is your
+        friend; defaults injected by the server, mutating webhooks, and operator-managed fields all
+        complicate the picture.</li>
+      <li>Upgrades are non-trivial. The API removes deprecated objects on a schedule. Add-ons (CSI,
+        CNI, ingress controllers) each have their own upgrade matrix.</li>
+      <li>The number of moving parts in a real production cluster is large. A modest EKS cluster has
+        the AWS Load Balancer Controller, External DNS, cert-manager, External Secrets, Karpenter,
+        ArgoCD, a logging agent, a metrics agent, a mesh, an autoscaler-of-pods, and several
+        others &mdash; each one its own controller, its own RBAC, its own upgrade cadence.</li>
+    </ul>
+
+    <p>
+      None of these are reasons not to use Kubernetes. They are reasons to take the operational side of
+      it seriously, which is the perspective this manual is written from.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Your fintech runs on EKS in eu-west-2. The decision to be on Kubernetes at all is partly a
+        compliance one &mdash; consistent runtime, consistent identity, consistent audit &mdash; and
+        partly a hiring one, since the ecosystem you can hire into already speaks Kubernetes. The
+        Compose-on-a-VPS architecture you ran for 1timelink is not wrong; it is what the same team
+        chooses when the surface area is smaller and the compliance and audit cost of a full platform
+        is not yet worth paying.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 03</h2>
+
+    <ol>
+      <li>The thing in the middle is not a server, it is an API.</li>
+      <li>The thing that makes the API useful is a federation of <em>controllers</em>, each watching for
+        objects it cares about and reconciling reality toward their spec.</li>
+      <li>&ldquo;Declarative&rdquo; means: you describe the desired state, the system closes the gap, the
+        gap will reopen, the system will close it again. Forever.</li>
+      <li>Almost everything interesting in your stack &mdash; Karpenter, KEDA, ArgoCD, ESO, Kong &mdash;
+        is a controller. Internalising the reconcile loop is the single biggest gain in mental model
+        you will get.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On your non-prod EKS, run <code>kubectl api-resources</code>. The list is long. Note the
+        <em>API group</em> column: <code>apps</code> for Deployments, <code>batch</code> for Jobs,
+        <code>networking.k8s.io</code> for Ingress, and a long tail of custom groups
+        (<code>karpenter.sh</code>, <code>keda.sh</code>, <code>argoproj.io</code>, <code>kuma.io</code>).
+        Each group is a separately versioned API surface. The custom ones are how the ecosystem
+        extends the core.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-01-containers.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">The Container, Properly Understood</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-03-control-plane.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">The Control Plane &amp; the Reconcile Loop</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

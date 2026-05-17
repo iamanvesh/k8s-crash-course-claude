@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.10 — Service Mesh, Kong Mesh (Kuma)</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="10">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 10 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 10</span><span class="dot"></span><span>Part Four · Edges &amp; Identity <span class="tag tag--redpin">Red Pin</span></span></p>
+    <h1 class="chapter-title">Service mesh.<br>What <em>Kong Mesh</em> is for, and what it is not.</h1>
+    <p class="chapter-deck">A mesh moves a long list of concerns out of your application code into the network layer. The list is shorter than the marketing suggests and the cost is real.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      A service mesh is the proposition that the things every microservice has to do &mdash; mTLS,
+      retries, circuit breaking, observability, identity-based authorization &mdash; should not be
+      twenty libraries embedded in twenty languages, but a transparent network layer the platform
+      operates once. This chapter explains how that works, where it pays for itself, and where it
+      doesn't.
+    </p>
+
+    <h2>The problem mesh exists to solve</h2>
+
+    <p>
+      In a fleet of dozens of microservices, every service ends up needing roughly the same set of
+      cross-cutting capabilities:
+    </p>
+
+    <ul>
+      <li>Mutual TLS between services so that &ldquo;the call came from <code>payments</code>&rdquo;
+        is a verifiable claim, not an X-Forwarded-For header.</li>
+      <li>Retries with exponential backoff for transient failures.</li>
+      <li>Circuit breakers to stop hammering a struggling downstream.</li>
+      <li>Per-call latency, error, and traffic metrics, broken down by source and destination.</li>
+      <li>Distributed tracing spans for every hop.</li>
+      <li>Authorization policy: &ldquo;the marketing service may not call the payments service.&rdquo;</li>
+      <li>Traffic shaping: 5% of payments traffic to <code>v2</code> for a canary.</li>
+    </ul>
+
+    <p>
+      In a library model, each of these is an SDK in your application. The Spring Cloud and Hystrix
+      world. It works, until you have services in seven languages, four major framework versions,
+      and a security team that wants mTLS rotated weekly. The library has to be updated everywhere,
+      every time. Upgrades become a project. Cross-language consistency is aspirational. A bug in
+      the retry logic ships in twenty deployments.
+    </p>
+
+    <p>
+      A mesh inverts this: it puts a small proxy <em>next to every pod</em> (the data plane), and a
+      control plane that pushes configuration to all those proxies from a single source. The
+      application makes a call to <code>http://payments</code>. The local proxy intercepts it, does
+      mTLS, applies retries, records metrics, sends the request, returns the response. The
+      application is unaware.
+    </p>
+
+    <h2>Sidecar vs ambient &mdash; the two data-plane models</h2>
+
+    <p>
+      Two architectures for the data plane.
+    </p>
+
+    <h3>Sidecar mode &mdash; one proxy per pod</h3>
+
+    <p>
+      The classic model, used by Istio, Linkerd's earlier versions, Kong Mesh / Kuma, and a few
+      others. An admission webhook injects an extra container into every pod &mdash; usually Envoy
+      &mdash; that intercepts all inbound and outbound traffic via iptables rules. The application
+      believes it's talking to <code>localhost:8080</code> or making outbound to
+      <code>https://payments</code>; in reality the proxy is in the middle of every connection.
+    </p>
+
+    <p>
+      Strengths: works on unmodified application code, very mature, fine-grained policy per pod.
+      Weaknesses: every pod has one extra container; that proxy needs CPU and memory (typically
+      ~100m CPU and 100&ndash;200Mi memory per sidecar, more under load); the latency cost is real
+      (~1ms per hop, both directions, so ~2ms round trip); and managing sidecar lifecycle alongside
+      the application is awkward, especially around shutdown.
+    </p>
+
+    <h3>Ambient mode &mdash; per-node, not per-pod</h3>
+
+    <p>
+      The newer model, championed by Istio Ambient and now also available in some form in Kong
+      Mesh. The data plane runs as a DaemonSet (one per node), not per pod. Traffic is intercepted
+      at the node level via eBPF or iptables, and policy is applied without injecting anything into
+      the application's pod.
+    </p>
+
+    <p>
+      Strengths: drastically reduced overhead (one proxy per node, not per pod), no admission
+      webhook gymnastics, no pod restart needed to enrol or leave the mesh. Weaknesses: less mature,
+      less fine-grained policy, model is still evolving, particularly for L7 controls (HTTP-aware
+      policy in ambient mode typically routes through a per-namespace &ldquo;waypoint proxy&rdquo;).
+    </p>
+
+    <p>
+      Kong Mesh's current default is sidecar. If your platform team is evaluating moving to ambient
+      mode (Kuma supports it), the cost reduction is meaningful for a fleet of dozens of services.
+      For this chapter we describe sidecar mode because it is what Red Pin almost certainly runs.
+    </p>
+
+    <h2>Kuma and Kong Mesh, in one paragraph</h2>
+
+    <p>
+      <strong>Kuma</strong> is the open-source control plane. It started at Kong and was donated to
+      the CNCF (well, was a CNCF sandbox project). It uses Envoy as the data plane (the same proxy
+      Istio uses, same proxy AWS App Mesh uses, same proxy at the heart of Cloudflare's edge), with
+      a Kuma-specific control plane that exposes a clean CRD-driven policy API and a multi-zone
+      model out of the box.
+    </p>
+
+    <p>
+      <strong>Kong Mesh</strong> is the commercial Kong distribution of Kuma. Adds enterprise
+      features (FIPS-compliant builds, OPA integration, HashiCorp Vault CA backend, advanced
+      observability dashboards, support). For all the architectural purposes of this chapter, Kong
+      Mesh <em>is</em> Kuma.
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 720 320" xmlns="http://www.w3.org/2000/svg">
+        <!-- control plane -->
+        <g transform="translate(260,20)">
+          <rect class="box-em" x="0" y="0" width="200" height="50" rx="3"/>
+          <text class="lbl-em" x="100" y="22" text-anchor="middle">Kong Mesh control plane</text>
+          <text class="lbl" x="100" y="38" text-anchor="middle">CA, policy compiler, xDS</text>
+        </g>
+
+        <!-- application pods with sidecars -->
+        <g transform="translate(20,140)">
+          <text class="lbl-em" x="0" y="-6">payments pod</text>
+          <rect class="box" x="0" y="0" width="200" height="60" rx="3"/>
+          <rect class="box" x="14" y="14" width="80" height="32" rx="2"/>
+          <text class="lbl" x="54" y="34" text-anchor="middle">app</text>
+          <rect class="box-em" x="106" y="14" width="80" height="32" rx="2"/>
+          <text class="lbl" x="146" y="34" text-anchor="middle" style="fill:var(--terra-deep)">envoy</text>
+        </g>
+
+        <g transform="translate(260,140)">
+          <text class="lbl-em" x="0" y="-6">accounts pod</text>
+          <rect class="box" x="0" y="0" width="200" height="60" rx="3"/>
+          <rect class="box" x="14" y="14" width="80" height="32" rx="2"/>
+          <text class="lbl" x="54" y="34" text-anchor="middle">app</text>
+          <rect class="box-em" x="106" y="14" width="80" height="32" rx="2"/>
+          <text class="lbl" x="146" y="34" text-anchor="middle" style="fill:var(--terra-deep)">envoy</text>
+        </g>
+
+        <g transform="translate(500,140)">
+          <text class="lbl-em" x="0" y="-6">ledger pod</text>
+          <rect class="box" x="0" y="0" width="200" height="60" rx="3"/>
+          <rect class="box" x="14" y="14" width="80" height="32" rx="2"/>
+          <text class="lbl" x="54" y="34" text-anchor="middle">app</text>
+          <rect class="box-em" x="106" y="14" width="80" height="32" rx="2"/>
+          <text class="lbl" x="146" y="34" text-anchor="middle" style="fill:var(--terra-deep)">envoy</text>
+        </g>
+
+        <!-- xDS arrows from CP to sidecars -->
+        <path class="arr dash" d="M 320 70 Q 200 100 165 140"/>
+        <path class="arr dash" d="M 360 70 Q 360 100 365 140"/>
+        <path class="arr dash" d="M 400 70 Q 530 100 605 140"/>
+        <text class="lbl" x="430" y="100" style="fill:var(--ink-faint)">xDS · config push</text>
+
+        <!-- mTLS arrow between sidecars -->
+        <path class="arr-em" d="M 220 178 H 258"/>
+        <polygon points="262,178 252,173 252,183" fill="var(--terra)"/>
+        <path class="arr-em" d="M 460 178 H 498"/>
+        <polygon points="502,178 492,173 492,183" fill="var(--terra)"/>
+        <text class="lbl" x="222" y="200" style="fill:var(--terra-deep)">mTLS</text>
+        <text class="lbl" x="462" y="200" style="fill:var(--terra-deep)">mTLS</text>
+
+        <text class="lbl" x="20" y="280" style="font-style:italic">app talks to localhost; envoy carries it over mTLS to the next envoy</text>
+      </svg>
+      <figcaption><span class="label">Fig. 10.1</span><span>One control plane, an Envoy per pod, mTLS between every pair, traffic policy compiled once and pushed.</span></figcaption>
+    </figure>
+
+    <h2>How a request actually moves through the mesh</h2>
+
+    <p>
+      Walk a payments &rarr; accounts call:
+    </p>
+
+    <ol>
+      <li>The Spring Boot app in <code>payments</code> calls
+        <code>http://accounts.accounts.svc.cluster.local/v1/account/123</code>. As far as the app is
+        concerned, this is plain HTTP.</li>
+      <li>iptables rules installed by Kuma's init container redirect the outbound TCP connection to
+        the local Envoy sidecar's egress listener.</li>
+      <li>Envoy in <code>payments</code> looks at its config (pushed by the control plane via xDS):
+        for destination <code>accounts</code>, the policy says &ldquo;use mTLS, retry on 5xx up to
+        twice, timeout 3s.&rdquo; Envoy picks a healthy endpoint from its load-balanced pool.</li>
+      <li>Envoy initiates a TLS connection to the chosen accounts pod's IP on the Envoy port.
+        Both sides present certificates issued by the mesh CA; both validate. The remote sidecar
+        verifies that the local sidecar's SPIFFE identity matches <code>payments</code>'s service
+        account, and the access policy permits payments&rarr;accounts.</li>
+      <li>Envoy in <code>accounts</code> receives the TLS, terminates it, and forwards a plain HTTP
+        request to its application container on <code>localhost</code>. The accounts app sees a
+        plain inbound HTTP request.</li>
+      <li>Response goes back the same path; both sidecars emit metrics (request count, latency,
+        bytes) labelled with source and destination service names.</li>
+    </ol>
+
+    <p>
+      The application code did not change. The network now has mTLS, retries, timeouts, observability,
+      and policy. This is the mesh's value proposition in full.
+    </p>
+
+    <h2>The SPIFFE identity model</h2>
+
+    <p>
+      The mesh issues each workload a certificate. The cert's identity is a SPIFFE URI of the form
+      <code>spiffe://mesh-name/ns/payments/sa/payments</code>. This identity is derived from the
+      pod's namespace and service account &mdash; not from the pod name, not from the IP, not from
+      any header. Two consequences:
+    </p>
+
+    <ul>
+      <li>Policy can say &ldquo;allow service-account <code>payments</code> in namespace
+        <code>payments</code> to call service-account <code>accounts</code> in namespace
+        <code>accounts</code>.&rdquo; This is the strongest available statement about the
+        caller's identity short of running on dedicated hardware.</li>
+      <li>If a pod gets compromised, the attacker has only that pod's identity. They cannot
+        impersonate <code>payments</code> from a pod that runs under a different service account.</li>
+    </ul>
+
+    <p>
+      Cert rotation happens automatically on a short schedule (hours, sometimes minutes). The Envoy
+      proxies handle the rotation transparently; the application has no notion of certificates.
+    </p>
+
+    <h2>The policy CRDs that matter</h2>
+
+    <p>
+      Kuma / Kong Mesh has gone through two generations of CRDs. The older &ldquo;policy 1&rdquo;
+      model used resources like <code>TrafficPermission</code> and <code>TrafficRoute</code>. The
+      newer &ldquo;Mesh*&rdquo; CRDs (<code>MeshTrafficPermission</code>,
+      <code>MeshTimeout</code>, <code>MeshRetry</code>, <code>MeshAccessLog</code>, &hellip;) use a
+      consistent <code>targetRef</code> + spec pattern and are the recommended way forward. Expect a
+      mix in any production cluster.
+    </p>
+
+    <h3>MeshTrafficPermission &mdash; the firewall, identity-aware</h3>
+
+    <pre class="code"><span class="filename">only payments may call accounts</span><span class="k">apiVersion</span>: kuma.io/v1alpha1
+<span class="k">kind</span>: MeshTrafficPermission
+<span class="k">metadata</span>:
+  <span class="k">name</span>: accounts-allow-payments
+  <span class="k">namespace</span>: accounts
+  <span class="k">labels</span>:
+    <span class="k">kuma.io/mesh</span>: default
+<span class="k">spec</span>:
+  <span class="k">targetRef</span>:
+    <span class="k">kind</span>: MeshService
+    <span class="k">name</span>: accounts_accounts_svc_80
+  <span class="k">from</span>:
+    - <span class="k">targetRef</span>:
+        <span class="k">kind</span>: MeshSubset
+        <span class="k">tags</span>:
+          <span class="k">kuma.io/service</span>: payments_payments_svc_80
+      <span class="k">default</span>:
+        <span class="k">action</span>: Allow
+    - <span class="k">targetRef</span>: { <span class="k">kind</span>: Mesh }
+      <span class="k">default</span>:
+        <span class="k">action</span>: Deny</pre>
+
+    <p>
+      Read top to bottom: the policy targets the <code>accounts</code> service; from
+      <code>payments</code>, allow; from everything else, deny. Once any
+      MeshTrafficPermission selects a destination, mesh default is deny. This is the L7
+      identity-aware firewall the NetworkPolicy of chapter 5 cannot express.
+    </p>
+
+    <h3>MeshTimeout, MeshRetry, MeshCircuitBreaker &mdash; the resilience trio</h3>
+
+    <pre class="code"><span class="filename">timeouts and retries on calls into accounts</span><span class="k">apiVersion</span>: kuma.io/v1alpha1
+<span class="k">kind</span>: MeshTimeout
+<span class="k">metadata</span>: { <span class="k">name</span>: accounts-3s, <span class="k">namespace</span>: accounts, <span class="k">labels</span>: { <span class="k">kuma.io/mesh</span>: default } }
+<span class="k">spec</span>:
+  <span class="k">targetRef</span>: { <span class="k">kind</span>: MeshService, <span class="k">name</span>: accounts_accounts_svc_80 }
+  <span class="k">from</span>:
+    - <span class="k">targetRef</span>: { <span class="k">kind</span>: Mesh }
+      <span class="k">default</span>:
+        <span class="k">connectionTimeout</span>: 5s
+        <span class="k">idleTimeout</span>: 30s
+        <span class="k">http</span>:
+          <span class="k">requestTimeout</span>: 3s
+<span class="c">---</span>
+<span class="k">apiVersion</span>: kuma.io/v1alpha1
+<span class="k">kind</span>: MeshRetry
+<span class="k">metadata</span>: { <span class="k">name</span>: accounts-retry, <span class="k">namespace</span>: accounts, <span class="k">labels</span>: { <span class="k">kuma.io/mesh</span>: default } }
+<span class="k">spec</span>:
+  <span class="k">targetRef</span>: { <span class="k">kind</span>: MeshService, <span class="k">name</span>: accounts_accounts_svc_80 }
+  <span class="k">from</span>:
+    - <span class="k">targetRef</span>: { <span class="k">kind</span>: Mesh }
+      <span class="k">default</span>:
+        <span class="k">http</span>:
+          <span class="k">numRetries</span>: 2
+          <span class="k">perTryTimeout</span>: 1s
+          <span class="k">retryOn</span>: [ 5xx, gateway-error, reset, connect-failure ]</pre>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; retries amplify</p>
+      <p>
+        Naive retries make outages worse. If every caller retries twice on 5xx, a struggling service
+        receives 3&times; its normal traffic exactly when it is least able to handle it. The
+        prudent shape is short retries with exponential backoff, a small budget, and explicit
+        retry-status codes. Kuma's <code>retryOn</code> defaults are reasonable but you should be
+        aware: a circuit breaker is the right partner to a retry policy.
+      </p>
+    </aside>
+
+    <h3>MeshHTTPRoute &mdash; traffic splitting and canaries</h3>
+
+    <p>
+      The mesh can also route based on headers, paths, and weights. The most common use is canary
+      rollouts: send 5% of traffic to a new revision of the service.
+    </p>
+
+    <pre class="code"><span class="filename">canary: 5% of payments traffic to v2</span><span class="k">apiVersion</span>: kuma.io/v1alpha1
+<span class="k">kind</span>: MeshHTTPRoute
+<span class="k">metadata</span>: { <span class="k">name</span>: payments-canary, <span class="k">namespace</span>: payments, <span class="k">labels</span>: { <span class="k">kuma.io/mesh</span>: default } }
+<span class="k">spec</span>:
+  <span class="k">targetRef</span>: { <span class="k">kind</span>: Mesh }
+  <span class="k">to</span>:
+    - <span class="k">targetRef</span>: { <span class="k">kind</span>: MeshService, <span class="k">name</span>: payments_payments_svc_80 }
+      <span class="k">rules</span>:
+        - <span class="k">default</span>:
+            <span class="k">backendRefs</span>:
+              - { <span class="k">kind</span>: MeshServiceSubset, <span class="k">name</span>: payments_payments_svc_80, <span class="k">tags</span>: { version: v1 }, <span class="k">weight</span>: 95 }
+              - { <span class="k">kind</span>: MeshServiceSubset, <span class="k">name</span>: payments_payments_svc_80, <span class="k">tags</span>: { version: v2 }, <span class="k">weight</span>: 5 }</pre>
+
+    <p>
+      &ldquo;Subsets&rdquo; are tag selectors on the same service. You label half your pods with
+      <code>version: v2</code> and run a higher-weight cutover by editing this object alone. Compared
+      to managing canary rollouts with two Deployments + manual replica counts + service selector
+      magic, this is dramatically cleaner.
+    </p>
+
+    <h2>Where the mesh does <em>not</em> help</h2>
+
+    <p>
+      Be honest about the limits.
+    </p>
+
+    <h3>Database and queue traffic</h3>
+
+    <p>
+      A pod calling Aurora Postgres is calling something outside the cluster, outside the mesh,
+      under no mesh identity. The mesh can do TLS to the AWS endpoint and can attach Envoy as an
+      outbound proxy, but it cannot do mTLS-with-pod-identity to Aurora &mdash; Aurora doesn't speak
+      that. The same applies to MSK, S3, every external API. The mesh's strong identity model only
+      covers calls between mesh-enrolled workloads.
+    </p>
+
+    <h3>Replacing security groups</h3>
+
+    <p>
+      Security groups are a node-level (instance-ENI-level) firewall. The mesh is a pod-level
+      L4/L7 firewall. They are not equivalent. SGs still need to be sane &mdash; a misconfigured SG
+      that lets the world into your worker nodes is not fixed by the mesh saying &ldquo;no service
+      accepts that traffic.&rdquo; The defence-in-depth answer is both: SGs lock down what can
+      reach the VPC; the mesh locks down what services can reach inside the cluster.
+    </p>
+
+    <h3>L7 controls for non-HTTP protocols</h3>
+
+    <p>
+      Kuma can route TCP, but HTTP-aware policy (retries on 5xx, route on path, header-based
+      auth) requires the mesh to understand the protocol. gRPC works (it's HTTP/2). Database wire
+      protocols, custom binary protocols, raw TCP &mdash; you get L4 mTLS and authorization, but no
+      L7 controls.
+    </p>
+
+    <h3>Removing the need for application-level retry logic</h3>
+
+    <p>
+      The mesh handles network-level retry (transient connection failures, 5xx). It cannot retry an
+      operation that needs idempotency keys, transactional semantics, or domain logic to know
+      whether a retry is safe. A payments service still needs to think about idempotency at the
+      application layer. Mesh retries are necessary, not sufficient.
+    </p>
+
+    <h2>The cost of running a mesh</h2>
+
+    <p>
+      An honest accounting:
+    </p>
+
+    <ul>
+      <li><strong>Latency.</strong> Each sidecar adds ~1ms per hop in normal operation. For a
+        two-service call: ~2&ndash;4ms added round-trip. For most APIs, fine. For high-frequency
+        internal calls, measurable.</li>
+      <li><strong>Resource overhead.</strong> Each sidecar wants 50&ndash;200m CPU and
+        100&ndash;300Mi memory depending on traffic. On a fleet of 200 pods, that's the cost of a
+        few extra nodes.</li>
+      <li><strong>Operational complexity.</strong> The control plane is another piece of software to
+        upgrade, monitor, and reason about. Envoy memory leaks have happened. The xDS push
+        latency matters at scale. Outages in the control plane have subtle effects on the data
+        plane.</li>
+      <li><strong>Debugging cost.</strong> When something is wrong, you now have two more layers
+        (your sidecar and the remote sidecar) to consider. <code>kumactl</code>, Envoy's admin
+        endpoint, and good metrics are how you cope.</li>
+    </ul>
+
+    <p>
+      For a small fleet (5 services), a mesh is overhead without proportional benefit. For
+      anything Red Pin-sized (dozens of services, regulatory requirement for mTLS-everywhere,
+      complex policy needs), it pays for itself. The transition point is somewhere between 10 and
+      30 services; somewhere there, the library-and-discipline approach starts to lose.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Kong Mesh's control plane runs in its own namespace, typically <code>kong-mesh-system</code>,
+        as a Deployment of <code>kuma-cp</code>. Every application namespace has a label that opts
+        it into automatic sidecar injection (something like
+        <code>kuma.io/sidecar-injection: enabled</code>). When you deploy a service into such a
+        namespace, the mutating webhook silently adds two containers to your pod: an init container
+        that programs iptables, and the Envoy sidecar. You can see them on any pod with
+        <code>kubectl describe pod &lt;name&gt;</code>. The PCI/regulatory framing for the mesh's
+        adoption almost certainly hinges on mTLS-everywhere being demonstrable to auditors &mdash;
+        the mesh produces the evidence cleanly, the library approach produces it via much more
+        effort.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 11</h2>
+
+    <ol>
+      <li>The mesh moves cross-cutting network concerns out of application code into a per-pod
+        proxy.</li>
+      <li>Identity is SPIFFE-based, tied to service account and namespace. This is what makes
+        authorization rich.</li>
+      <li>The CRD model is Mesh* policies attached to MeshServices. mTLS, timeouts, retries,
+        traffic splits, access control.</li>
+      <li>The mesh does not cover calls to anything outside the mesh (databases, external APIs).
+        Defence in depth still wants SGs and good application logic.</li>
+      <li>The cost is real; the value scales with fleet size and policy complexity.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, pick any application pod and confirm the sidecar's presence:
+        <code>kubectl get pod &lt;name&gt; -o jsonpath='{.spec.containers[*].name}'</code>. You
+        should see <code>kuma-sidecar</code> alongside your app. Then port-forward to the Envoy
+        admin endpoint &mdash;
+        <code>kubectl port-forward pod/&lt;name&gt; 9901</code> &mdash; and hit
+        <code>http://localhost:9901/clusters</code> to see Envoy's live view of every upstream
+        cluster it knows about. The output is dense; the point is to see that this is just a
+        process you can inspect, with config pushed to it.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-09-ingress-kong.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Ingress, Gateway API, and Kong</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-11-storage.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Persistent State &mdash; CSI &amp; EBS</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

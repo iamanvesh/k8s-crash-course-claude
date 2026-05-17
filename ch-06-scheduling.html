@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.06 — Scheduling &amp; the Resource Model</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="06">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 06 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 06</span><span class="dot"></span><span>Part Two · Workloads &amp; Substrate</span></p>
+    <h1 class="chapter-title">Scheduling, and<br>the <em>resource model</em>.</h1>
+    <p class="chapter-deck">Requests are a promise to the cluster. Limits are a promise to the kernel. The two are unrelated and the difference will save your fleet.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      Where Chapter 3 explained that the scheduler picks a node for each pod, this chapter explains
+      <em>how</em>. The mental model is short: the scheduler does a feasibility pass (filter), then a
+      desirability pass (score), and picks the highest-scoring feasible node. Everything else &mdash;
+      requests, limits, affinities, taints, spreads &mdash; is input to one of those passes.
+    </p>
+
+    <h2>Requests vs limits &mdash; the most consequential pair of numbers</h2>
+
+    <p>
+      Every container can declare two things for CPU and memory:
+    </p>
+
+    <ul>
+      <li><strong>Requests.</strong> &ldquo;Schedule me on a node that has at least this much free.&rdquo;
+        Used by the scheduler. Once running, requests are also the floor enforced by the kernel: your
+        pod is guaranteed this much CPU even under contention.</li>
+      <li><strong>Limits.</strong> &ldquo;Do not let me consume more than this.&rdquo; Used by the
+        kernel via cgroups. Exceeding the CPU limit throttles you; exceeding the memory limit gets
+        you OOM-killed.</li>
+    </ul>
+
+    <p>
+      The asymmetry is the part backend engineers most often get wrong. <em>The scheduler does not
+      look at limits.</em> It only sees requests. If you write
+      <code>requests: 100m / 128Mi</code> and <code>limits: 4 / 4Gi</code>, the scheduler treats your
+      pod as a 100m CPU / 128Mi memory pod and will pack accordingly. Whether you actually use 4 CPUs
+      at runtime is the kernel's problem, not the scheduler's. This is what makes overcommitment work
+      and also what causes thundering-herd noisy-neighbour outages on poorly-tuned nodes.
+    </p>
+
+    <pre class="code"><span class="filename">a reasonable resource shape for a Spring Boot service</span><span class="k">resources</span>:
+  <span class="k">requests</span>:
+    <span class="k">cpu</span>: 250m     <span class="c"># 0.25 vCPU, scheduling floor</span>
+    <span class="k">memory</span>: 768Mi <span class="c"># also the OOM-protected reservation</span>
+  <span class="k">limits</span>:
+    <span class="k">cpu</span>: 1500m    <span class="c"># may burst to 1.5 vCPU then throttle</span>
+    <span class="k">memory</span>: 1Gi   <span class="c"># OOM-kill threshold</span></pre>
+
+    <h3>Memory limits are deadly; CPU limits are <em>usually</em> harmful</h3>
+
+    <p>
+      This is a contentious topic with broad consensus inside it. The consensus is roughly:
+    </p>
+
+    <ul>
+      <li><strong>Always set memory requests = limits.</strong> Memory is non-compressible; the kernel
+        cannot &ldquo;throttle&rdquo; you to fewer pages. If you exceed your memory limit, you die.
+        Setting request = limit guarantees that the scheduler reserved the memory you might use.</li>
+      <li><strong>Set CPU requests, often <em>don't</em> set CPU limits.</strong> CPU is compressible;
+        the kernel will throttle you if you exceed your fair share. CPU limits introduce hard
+        throttling that is famously bad for latency-sensitive workloads (the Linux CFS bandwidth
+        controller has known issues). Many production teams leave CPU limits off and rely on requests
+        for fair sharing.</li>
+    </ul>
+
+    <p>
+      The counter-argument: without CPU limits, a misbehaving pod can starve siblings. The pragmatic
+      compromise is generous limits (say, 4&times; request) that effectively only cap pathological
+      runaway behaviour.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; the JVM and CPU limits</p>
+      <p>
+        The JVM looks at the cgroup CPU quota when deciding ForkJoinPool sizes, ParallelGC threads,
+        and the default number of HTTP worker threads. A pod with
+        <code>limits.cpu: 1</code> on a 16-vCPU node will see only one CPU and size its thread pools
+        accordingly &mdash; even if no contention exists and no throttling actually happens. The
+        result is good thread isolation and possibly poor throughput. Worth profiling under load
+        before committing to tight CPU limits on Spring Boot services.
+      </p>
+    </aside>
+
+    <h2>QoS classes &mdash; what the kernel does when memory is tight</h2>
+
+    <p>
+      Kubernetes labels every pod with a Quality-of-Service class based on its resource declarations.
+      The class controls eviction order when the node is under memory pressure.
+    </p>
+
+    <table>
+      <thead><tr><th>Class</th><th>How you get it</th><th>What it means</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>Guaranteed</strong></td>
+          <td>Every container has request = limit for both CPU and memory.</td>
+          <td>Highest priority. Last to be OOM-killed under node pressure.</td>
+        </tr>
+        <tr>
+          <td><strong>Burstable</strong></td>
+          <td>At least one request, but request &ne; limit somewhere.</td>
+          <td>The middle case. Most application pods are here.</td>
+        </tr>
+        <tr>
+          <td><strong>BestEffort</strong></td>
+          <td>No requests or limits anywhere.</td>
+          <td>First to be evicted. Should be reserved for development scratch pods.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <p>
+      For Red Pin's revenue path &mdash; the payments service &mdash; <strong>Guaranteed</strong> is
+      the right choice. Set CPU and memory request = limit. The pod is harder to schedule (the
+      scheduler needs an exact-fit node), but in exchange the kernel will not OOM-kill it unless its
+      own memory limit is breached.
+    </p>
+
+    <h2>The scheduler's two passes</h2>
+
+    <p>
+      The default scheduler runs a pipeline of plugins, but conceptually:
+    </p>
+
+    <ol>
+      <li><strong>Filter.</strong> Eliminate nodes that cannot host the pod. Reasons include: not
+        enough allocatable CPU/memory, taints the pod doesn't tolerate, a nodeSelector that doesn't
+        match, no IP capacity left (the VPC CNI exposes this), volume zone mismatch, image is for the
+        wrong architecture.</li>
+      <li><strong>Score.</strong> Rank the surviving nodes. The default scoring blends a handful of
+        priorities: least-requested (prefer emptier nodes), balanced allocation (prefer nodes whose
+        CPU and memory use rise together), node affinity weights, topology spread weights, image
+        locality (the image is already pulled).</li>
+    </ol>
+
+    <p>
+      The pod is bound to the top-scoring node by patching its <code>spec.nodeName</code>. The kubelet
+      on that node sees it and runs it.
+    </p>
+
+    <p>
+      If no node passes the filter, the pod stays <code>Pending</code>. Karpenter (chapter 7) watches
+      <em>specifically</em> for unschedulable pods and provisions new nodes to satisfy them &mdash; that
+      is its whole job. Before Karpenter, you would either over-provision or live with the wait.
+    </p>
+
+    <h2>nodeSelector, affinity, anti-affinity</h2>
+
+    <p>
+      Three increasingly expressive ways to constrain where a pod runs.
+    </p>
+
+    <p>
+      <code>nodeSelector</code> is the simple form: &ldquo;only nodes with this label.&rdquo; A common
+      use is segregating workload classes:
+    </p>
+
+    <pre class="code"><span class="k">nodeSelector</span>:
+  <span class="k">workload-class</span>: <span class="s">payments-prod</span></pre>
+
+    <p>
+      <code>affinity</code> is the expressive form. It supports required (hard) and preferred (soft)
+      rules, and it can match across nodes by label expressions:
+    </p>
+
+    <pre class="code"><span class="k">affinity</span>:
+  <span class="k">nodeAffinity</span>:
+    <span class="k">requiredDuringSchedulingIgnoredDuringExecution</span>:
+      <span class="k">nodeSelectorTerms</span>:
+        - <span class="k">matchExpressions</span>:
+            - { <span class="k">key</span>: karpenter.k8s.aws/instance-category, <span class="k">operator</span>: In, <span class="k">values</span>: [m, c] }
+            - { <span class="k">key</span>: kubernetes.io/arch,                  <span class="k">operator</span>: In, <span class="k">values</span>: [amd64] }</pre>
+
+    <p>
+      <code>podAffinity</code> and <code>podAntiAffinity</code> are about pod-to-pod placement: &ldquo;co-locate
+      me with pods labelled X&rdquo; or &ldquo;keep me away from pods labelled X.&rdquo; The most
+      common use is anti-affinity for spreading replicas:
+    </p>
+
+    <pre class="code"><span class="k">affinity</span>:
+  <span class="k">podAntiAffinity</span>:
+    <span class="k">preferredDuringSchedulingIgnoredDuringExecution</span>:
+      - <span class="k">weight</span>: 100
+        <span class="k">podAffinityTerm</span>:
+          <span class="k">labelSelector</span>: { matchLabels: { app: payments } }
+          <span class="k">topologyKey</span>: topology.kubernetes.io/zone   <span class="c"># spread across AZs</span></pre>
+
+    <p>
+      This says &ldquo;prefer that two payments pods aren't in the same AZ.&rdquo; <code>topologyKey</code>
+      is the dimension; common values are <code>kubernetes.io/hostname</code> (one per node) and the
+      zone label (one per AZ).
+    </p>
+
+    <h3>topologySpreadConstraints &mdash; the modern shape</h3>
+
+    <p>
+      podAntiAffinity has a known scalability problem: its semantics force the scheduler to compare
+      every candidate node against every other selected pod, which becomes O(n&times;m) painful at
+      scale. The modern replacement is <code>topologySpreadConstraints</code>, which describes the
+      goal (&ldquo;these pods should be evenly distributed across these topology domains within this
+      skew&rdquo;) without the same cost.
+    </p>
+
+    <pre class="code"><span class="k">topologySpreadConstraints</span>:
+  - <span class="k">maxSkew</span>: 1
+    <span class="k">topologyKey</span>: topology.kubernetes.io/zone
+    <span class="k">whenUnsatisfiable</span>: ScheduleAnyway   <span class="c"># or DoNotSchedule (hard)</span>
+    <span class="k">labelSelector</span>: { matchLabels: { app: payments } }</pre>
+
+    <p>
+      Read: &ldquo;the count of payments pods in each AZ may differ by at most one.&rdquo; This is the
+      right tool for HA across AZs.
+    </p>
+
+    <h2>Taints and tolerations &mdash; the inverse</h2>
+
+    <p>
+      Where affinity is the <em>pod</em> declaring what it wants, taints are the <em>node</em>
+      declaring who is welcome. A taint on a node has the form
+      <code>key=value:Effect</code>. Pods that do not tolerate the taint are not scheduled there.
+    </p>
+
+    <p>
+      Effects: <code>NoSchedule</code> (filter out new pods), <code>PreferNoSchedule</code> (soft),
+      <code>NoExecute</code> (also evict existing pods that don't tolerate).
+    </p>
+
+    <p>
+      The canonical use is to reserve a group of nodes for a particular kind of workload &mdash;
+      GPU nodes, big-RAM nodes, spot nodes. You taint them, and only pods that <em>tolerate</em> that
+      taint land on them.
+    </p>
+
+    <pre class="code"><span class="filename">node taint applied by Karpenter for spot capacity</span>karpenter.sh/capacity-type=spot:NoSchedule
+
+<span class="filename">a pod that opts in to running on spot</span><span class="k">tolerations</span>:
+  - <span class="k">key</span>: karpenter.sh/capacity-type
+    <span class="k">operator</span>: Equal
+    <span class="k">value</span>: spot
+    <span class="k">effect</span>: NoSchedule</pre>
+
+    <p>
+      Many DaemonSets need to tolerate <em>everything</em> because they need to run on every node
+      regardless of its purpose. You'll see broad tolerations like
+      <code>operator: Exists</code> in their specs &mdash; that says &ldquo;tolerate every taint.&rdquo;
+    </p>
+
+    <h2>Priority &amp; preemption</h2>
+
+    <p>
+      A <code>PriorityClass</code> attaches a numeric priority to a pod. If a high-priority pod is
+      unschedulable and the cluster has lower-priority pods occupying space it could use, the
+      scheduler can <em>preempt</em> &mdash; evict the lower-priority pods &mdash; to make room. Two
+      built-in classes exist: <code>system-cluster-critical</code> and
+      <code>system-node-critical</code>, used by core platform components.
+    </p>
+
+    <p>
+      Application teams rarely set custom priority classes; platform teams use them to ensure
+      Karpenter, the CNI, kube-proxy, and CoreDNS cannot be starved out by application pods. Worth
+      knowing the mechanism exists.
+    </p>
+
+    <h2>The full picture</h2>
+
+    <p>
+      Put together: a pod's destination is determined by node capacity (filter), affinities and
+      taints (filter + score), topology spreads (score), and priority (preempt). All of this is
+      synchronous: the scheduler holds the pod, evaluates, and emits a binding within milliseconds.
+      The slow part of scheduling, in practice, is image pull and probe-warmup &mdash; the
+      <em>kubelet</em>'s side &mdash; not the scheduler itself.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        On Karpenter-driven clusters, the constraint set you write on a pod (architecture,
+        instance category, capacity type, zone) flows directly into Karpenter's NodePool selectors
+        when no node fits. That is the bridge chapter 7 explains. For now: when you write a
+        <code>nodeAffinity</code> on a payments pod that says &ldquo;arm64, m-class, on-demand, in
+        eu-west-2a&rdquo;, you are not just steering scheduling &mdash; you are constraining what
+        new node Karpenter will buy from AWS if needed. Specificity has a cost.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 07</h2>
+
+    <ol>
+      <li>Requests drive the scheduler. Limits drive the kernel. They are unrelated.</li>
+      <li>Set memory request = limit for predictability. Set CPU requests; consider leaving CPU
+        limits off or generous.</li>
+      <li>QoS class is derived from your declarations &mdash; aim for Guaranteed on revenue paths.</li>
+      <li>Affinity expresses pod opinions; taints express node opinions; spread expresses fleet
+        intent.</li>
+      <li>An unschedulable pod is the trigger Karpenter listens for. Understanding the filter is
+        understanding Karpenter's input.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, create an obviously-unschedulable pod &mdash; say, request
+        <code>cpu: 200</code> (200 vCPUs) &mdash; in a sandbox namespace. It will sit Pending. Run
+        <code>kubectl describe pod &lt;name&gt;</code> and look at the Events at the bottom. You will
+        see the scheduler explaining, in plain English, exactly which nodes it filtered out and why
+        (&ldquo;3 Insufficient cpu, 2 node(s) had untolerated taint&rdquo;). This is the most useful
+        diagnostic tool in the platform, and most people never read it.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-05-networking.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Networking Inside the Cluster</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-07-karpenter.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Cluster Scaling &mdash; Cluster Autoscaler &rarr; Karpenter</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

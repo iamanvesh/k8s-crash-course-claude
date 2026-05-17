@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.14 — Observability</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="14">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 14 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 14</span><span class="dot"></span><span>Part Five · Delivery &amp; Operation <span class="tag tag--redpin">Red Pin</span></span></p>
+    <h1 class="chapter-title">Observability.<br>The <em>daily kit</em>, the agents, the destinations.</h1>
+    <p class="chapter-deck">Logs, metrics, and traces in Kubernetes are unremarkable as concepts. What's interesting is how they get out of the cluster &mdash; and what they cost when the cluster is large.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      A pod writes to stdout; a DaemonSet on the same node reads its log file off the host disk; an
+      aggregator ships those lines somewhere centralised. A pod's process exposes a
+      <code>/metrics</code> endpoint; Prometheus scrapes it. A trace SDK emits spans; an
+      OpenTelemetry collector ships them onwards. Three patterns, three pipelines, one source of
+      operational truth. This chapter walks the kit you use day-to-day and the agents under it.
+    </p>
+
+    <h2>The daily kubectl kit</h2>
+
+    <p>
+      Before any of the agents matter, a short tour of the CLI ergonomics that distinguish someone
+      who lives in <code>kubectl</code> from someone who fights with it.
+    </p>
+
+    <h3>kubectx / kubens</h3>
+
+    <p>
+      A pair of tiny utilities. <code>kubectx</code> switches between cluster contexts (prod, staging,
+      dr) without editing <code>~/.kube/config</code>. <code>kubens</code> sets the default
+      namespace for the current context. Working without them means typing
+      <code>--context redpin-prod -n payments</code> on every command. Working with them means
+      typing once per session.
+    </p>
+
+    <pre class="term"><span class="prompt">$</span> kubectx redpin-staging
+<span class="out">Switched to context "redpin-staging".</span>
+<span class="prompt">$</span> kubens payments
+<span class="out">Context "redpin-staging" modified.
+Active namespace is "payments".</span></pre>
+
+    <h3>k9s</h3>
+
+    <p>
+      A terminal UI for navigating the cluster. <code>k9s</code> opens a colour-coded, keyboard-driven
+      table view of pods, deployments, services, &mdash; everything. You see live status updates,
+      filter, exec into containers, view logs, port-forward. It is the difference between
+      <code>kubectl get pods | grep payments | awk &hellip;</code> and pressing two keys.
+    </p>
+
+    <p>
+      The few keystrokes worth remembering on day one: <code>:pods</code> jumps to the pods view,
+      <code>:po</code> short form, <code>/payments</code> filters, <kbd>l</kbd> opens logs,
+      <kbd>s</kbd> opens a shell, <kbd>d</kbd> opens <code>describe</code>, <kbd>y</kbd> shows the
+      YAML, <kbd>:ns</kbd> switches namespace. <code>?</code> shows everything.
+    </p>
+
+    <h3>stern</h3>
+
+    <p>
+      Multi-pod log tail. <code>stern -n payments payments</code> tails logs from every pod whose
+      name starts with <code>payments</code> in the <code>payments</code> namespace, prefixing each
+      line with the pod name. Reading a problem across 6 pods of a Deployment is what stern
+      exists for; <code>kubectl logs</code> only does one pod at a time.
+    </p>
+
+    <pre class="term"><span class="prompt">$</span> stern -n payments payments --since 5m
+<span class="out">+ payments-7c9f8d-xq2 › app
++ payments-7c9f8d-h4d › app
++ payments-7c9f8d-m9p › app
+payments-7c9f8d-xq2 app 12:31:08 [main] INFO  ProcessingService  - charge accepted id=...</span></pre>
+
+    <h2>Logs &mdash; the path off the node</h2>
+
+    <p>
+      A container's stdout and stderr are captured by containerd into log files on the host, by
+      convention at <code>/var/log/pods/&lt;ns&gt;_&lt;pod&gt;_&lt;uid&gt;/&lt;container&gt;/N.log</code>.
+      <code>kubectl logs</code> works by asking the kubelet to read those files. They get rotated
+      by the kubelet at a size threshold; nothing keeps them past a few rotations.
+    </p>
+
+    <p>
+      To keep logs, you need an agent on the node that reads those files and ships them somewhere
+      durable. At Red Pin that agent is almost certainly <strong>Fluent Bit</strong>, run as a
+      DaemonSet, shipping to <strong>Coralogix</strong>.
+    </p>
+
+    <h3>Fluent Bit, briefly</h3>
+
+    <p>
+      Fluent Bit is a small (in C) log collector with a pipeline of input &rarr; filter &rarr;
+      output plugins. The Kubernetes pattern:
+    </p>
+
+    <ul>
+      <li><strong>Input.</strong> Tail files under <code>/var/log/containers/</code> (a symlink
+        directory the kubelet maintains).</li>
+      <li><strong>Filter.</strong> The <code>kubernetes</code> filter looks at the path of each log
+        line, finds the pod's metadata via the API server, and decorates the line with namespace,
+        pod name, container name, labels, annotations.</li>
+      <li><strong>Filter.</strong> Optional parsing: if the log line is JSON, parse it into fields;
+        if it has a known shape (Spring Boot logback line, JVM stack trace), reconstruct
+        multi-line messages.</li>
+      <li><strong>Output.</strong> Ship to Coralogix via its HTTP / Coralogix-specific plugin.</li>
+    </ul>
+
+    <p>
+      The DaemonSet runs as a privileged pod on every node, mounts <code>/var/log</code> from the
+      host as a read-only volume, and talks to the cluster API for the kubernetes filter (using a
+      ServiceAccount with read on pods). Its config is a ConfigMap mounted into the pod.
+    </p>
+
+    <h3>Coralogix &mdash; the destination</h3>
+
+    <p>
+      Coralogix is a log SaaS. Fluent Bit ships, Coralogix indexes, you query through their UI or
+      Logsign-style API. The Coralogix-specific behaviours worth knowing:
+    </p>
+
+    <ul>
+      <li>It splits logs into <em>severity tiers</em> for cost (Frequent / Monitor / Compliance),
+        and you assign tier per source. Cheap tier loses log retention quickly; expensive tier
+        keeps everything.</li>
+      <li>It has a query language ({DataPrime / Lucene-ish}) that operates on the parsed JSON
+        fields. Application logs benefit dramatically from being structured JSON at source.</li>
+      <li>Alerts are defined as queries with thresholds. Your platform team probably has alerts on
+        <code>level=ERROR AND application=payments</code> firing into PagerDuty.</li>
+    </ul>
+
+    <p>
+      The relevance to you as a developer: write structured logs. Logback's <code>JsonEncoder</code>
+      or Logstash's <code>encoder</code> turns a Spring Boot log line into a JSON object Fluent Bit
+      parses directly. Querying <code>traceId:abc123</code> in Coralogix to follow a request is the
+      payoff.
+    </p>
+
+    <h2>Metrics &mdash; pull-based scrape</h2>
+
+    <p>
+      Kubernetes metrics come from two distinct universes:
+    </p>
+
+    <ul>
+      <li><strong>Cluster-level.</strong> Pod counts, deployment status, node conditions, resource
+        usage by namespace. Sourced from kube-state-metrics and node-exporter (and cAdvisor's
+        kubelet-embedded metrics).</li>
+      <li><strong>Application-level.</strong> Whatever your app exposes &mdash; Micrometer endpoint
+        for Spring Boot, custom counters and histograms, business metrics.</li>
+    </ul>
+
+    <p>
+      Both are scraped by a <strong>Prometheus</strong> server (also typically run as a StatefulSet,
+      it's one of the few PVC-using workloads chapter 11 mentioned). Prometheus stores them in its
+      time-series DB; Grafana queries Prometheus.
+    </p>
+
+    <h3>The three sources of cluster metrics</h3>
+
+    <ul>
+      <li><strong>kube-state-metrics.</strong> A deployment that watches the API server and exposes
+        <em>state</em> as metrics: <code>kube_deployment_status_replicas_available</code>,
+        <code>kube_pod_container_status_ready</code>, <code>kube_node_status_condition</code>.
+        Tells you what's going on at the K8s object layer.</li>
+      <li><strong>node-exporter.</strong> A DaemonSet exposing host-level metrics: CPU steal, disk
+        I/O latency, network errors, file descriptor counts. Tells you about the node's Linux.</li>
+      <li><strong>cAdvisor / kubelet metrics.</strong> Built into the kubelet, exposed at
+        <code>:10250/metrics/cadvisor</code>. Per-container CPU, memory, network, filesystem usage.
+        Tells you what each pod is actually consuming.</li>
+    </ul>
+
+    <h3>ServiceMonitor &mdash; how Prometheus finds things</h3>
+
+    <p>
+      The <em>Prometheus Operator</em> (yet another operator) introduces CRDs that decouple
+      Prometheus configuration from the Prometheus pod. The most relevant is
+      <strong>ServiceMonitor</strong>: an object that says &ldquo;scrape all pods backing this
+      Service on this port at this path.&rdquo;
+    </p>
+
+    <pre class="code"><span class="filename">scrape the payments service's /actuator/prometheus</span><span class="k">apiVersion</span>: monitoring.coreos.com/v1
+<span class="k">kind</span>: ServiceMonitor
+<span class="k">metadata</span>: { <span class="k">name</span>: payments, <span class="k">namespace</span>: payments }
+<span class="k">spec</span>:
+  <span class="k">selector</span>: { <span class="k">matchLabels</span>: { <span class="k">app</span>: payments } }
+  <span class="k">endpoints</span>:
+    - <span class="k">port</span>: http
+      <span class="k">path</span>: /actuator/prometheus
+      <span class="k">interval</span>: 30s</pre>
+
+    <p>
+      The Prometheus Operator's controller watches ServiceMonitors, generates a Prometheus config,
+      and reloads the Prometheus pod. The application team declares <em>what</em> to scrape; the
+      platform team owns Prometheus itself.
+    </p>
+
+    <h3>Cardinality &mdash; the silent killer</h3>
+
+    <p>
+      Prometheus stores one time series per unique combination of metric name + label values. If
+      your <code>http_requests_total</code> metric has labels <code>method</code>, <code>status</code>,
+      <code>endpoint</code>, and <code>user_id</code> &mdash; and <code>user_id</code> has a
+      million values &mdash; you have a million time series, and Prometheus melts. The rule: labels
+      must have bounded cardinality. <code>endpoint</code> is fine (a handful). <code>user_id</code>
+      is not. This is the single most common Prometheus failure mode at scale.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; the metric that nobody scrapes</p>
+      <p>
+        Pods can expose a beautiful Micrometer endpoint and no ServiceMonitor selects it. Result:
+        you see the metric locally on <code>kubectl port-forward</code>, but Grafana shows nothing
+        and you assume the metric isn't working. Verify with
+        <code>kubectl get servicemonitors -A</code> and check the selector against your Service's
+        labels.
+      </p>
+    </aside>
+
+    <h2>Traces &mdash; the span pipeline</h2>
+
+    <p>
+      A trace is a tree of spans, each representing a unit of work, with a propagated trace ID.
+      The application has to participate: it has to generate spans, propagate context across
+      service hops, and emit spans somewhere. The current standard is OpenTelemetry (OTel) &mdash;
+      a vendor-neutral specification and a collection of SDKs.
+    </p>
+
+    <p>
+      In a typical cluster:
+    </p>
+
+    <ul>
+      <li>Applications use the OTel SDK (auto-instrumentation for Spring Boot is mature).</li>
+      <li>An <strong>OpenTelemetry Collector</strong> runs as a DaemonSet (per node) or Deployment
+        (centralised). Receives OTLP traces from the apps, batches, transforms, exports.</li>
+      <li>The export target is wherever your trace backend lives &mdash; Jaeger, Tempo, Honeycomb,
+        or a commercial APM.</li>
+    </ul>
+
+    <h3>Dynatrace OneAgent &mdash; the all-in-one alternative</h3>
+
+    <p>
+      Dynatrace's pattern is different. Their OneAgent runs as a DaemonSet (one pod per node), with
+      privileged access to the host so it can attach to <em>every</em> process on the node &mdash;
+      including application pods &mdash; via instrumentation hooks (eBPF on newer kernels, kernel
+      modules historically). The agent then captures everything: traces, metrics, host details,
+      automatic dependency mapping, all sent to the Dynatrace SaaS backend.
+    </p>
+
+    <p>
+      Pros: zero application changes. The agent automatically discovers services, traces requests,
+      builds the topology. Operationally very low-touch.
+    </p>
+
+    <p>
+      Cons: a vendor lock-in story, with privileged access to every pod on the node. Cost scales
+      with cluster size. The agent itself uses meaningful CPU and memory per node.
+    </p>
+
+    <p>
+      The note in your prompt that Dynatrace is &ldquo;under evaluation for retirement&rdquo; at Red
+      Pin is consistent with the broader industry shift: OneAgent's value over OTel + an OSS
+      backend has narrowed as OTel auto-instrumentation has improved. The replacement at Red Pin is
+      probably moving to OTel-based instrumentation with a self-hosted or specialised backend.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; trace IDs lost at boundaries</p>
+      <p>
+        A trace propagates only as long as every hop forwards the trace header
+        (<code>traceparent</code> for W3C, <code>x-b3-traceid</code> for B3). The mesh's
+        sidecar forwards them by default; your application code has to forward them on any custom
+        outbound HTTP, on Kafka producer headers, and through any thread-pool boundaries
+        (asynchronous code is the most frequent context-loss point). A &ldquo;trace stops at the
+        kafka consumer&rdquo; symptom is almost always the producer not setting the header.
+      </p>
+    </aside>
+
+    <h2>The agent pattern, observed</h2>
+
+    <p>
+      Look across the chapter and you see the same DaemonSet pattern three times:
+    </p>
+
+    <table>
+      <thead><tr><th>Signal</th><th>Per-node agent</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td>Logs</td>           <td>Fluent Bit</td>          <td>Tails container log files, ships to Coralogix.</td></tr>
+        <tr><td>Host metrics</td>   <td>node-exporter</td>       <td>Exposes Linux metrics for Prometheus scrape.</td></tr>
+        <tr><td>App metrics</td>    <td>(no agent &mdash; scraped from each pod)</td><td>Prometheus pulls from app endpoints.</td></tr>
+        <tr><td>Traces</td>         <td>OTel collector</td>      <td>Receives spans, batches, exports.</td></tr>
+        <tr><td>All of the above</td><td>Dynatrace OneAgent</td> <td>Privileged hook-based discovery (where used).</td></tr>
+      </tbody>
+    </table>
+
+    <p>
+      Each agent costs node resources. On a busy production cluster the &ldquo;platform
+      overhead&rdquo; per node can easily be 200&ndash;400m CPU and 500Mi&ndash;1Gi memory before
+      any application runs. This is the floor that justifies not provisioning t3.small nodes
+      mentioned in chapter 7.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Logs go to Coralogix via Fluent Bit. Metrics live in Prometheus (either self-managed or
+        Grafana Cloud) with Grafana for dashboards. Traces &mdash; currently Dynatrace OneAgent on
+        the road to retirement, likely toward OTel-based instrumentation. The kubectl kit
+        (<code>k9s</code>, <code>kubectx</code>, <code>kubens</code>, <code>stern</code>) is what
+        every engineer who lives in the cluster has installed. Setting these up on day one pays
+        back permanently.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 15</h2>
+
+    <ol>
+      <li>Container stdout goes to host files; an agent ships them off. At Red Pin that pipeline
+        ends in Coralogix.</li>
+      <li>Metrics are scraped by Prometheus from pod endpoints, kube-state-metrics, and
+        node-exporter. ServiceMonitors are how application services opt in.</li>
+      <li>Traces require application participation. OpenTelemetry is the standard; Dynatrace
+        OneAgent is the privileged-DaemonSet alternative.</li>
+      <li>Cardinality is the silent killer of any Prometheus-shaped system.</li>
+      <li>The kubectl kit (<code>k9s</code>, <code>kubectx</code>/<code>kubens</code>,
+        <code>stern</code>) compounds. Install on day one.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, install k9s if you don't have it (<code>brew install k9s</code> on a Mac).
+        Open it, navigate to a service's pods, press <kbd>l</kbd> on one to read its logs.
+        Separately, port-forward to the Prometheus UI for your cluster and run a query like
+        <code>sum by (namespace) (rate(http_server_requests_seconds_count[5m]))</code> &mdash; if
+        the metric exists, you'll see a per-namespace RPS. The same data is in Grafana but
+        Prometheus's raw UI is what you reach for when a dashboard is wrong.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-13-helm-argocd.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Helm, Kustomize, and ArgoCD</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-15-day-2.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Day-Two Operations</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.07 — Cluster Scaling, Karpenter</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="07">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 07 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 07</span><span class="dot"></span><span>Part Three · Elasticity <span class="tag tag--redpin">Red Pin</span></span></p>
+    <h1 class="chapter-title">Cluster scaling.<br>From ASGs to <em>Karpenter</em>.</h1>
+    <p class="chapter-deck">The single biggest cost lever in EKS, and the one whose mechanics are most worth understanding properly.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      The problem is simple to state: pods need nodes; demand changes; nodes cost money. The shape
+      of the solution has changed twice in the EKS era &mdash; first with Cluster Autoscaler, more
+      recently with Karpenter. The difference between them is not incremental; it is a different
+      architectural premise. Understanding both makes Karpenter's behaviour predictable instead of
+      magical.
+    </p>
+
+    <h2>The premise of Cluster Autoscaler</h2>
+
+    <p>
+      Cluster Autoscaler (&ldquo;CA&rdquo;) operates at the level of <em>node groups</em>. On EKS, a
+      node group is an Auto Scaling Group of EC2 instances of one (or a small set of) instance
+      type(s), in a fixed set of subnets. CA watches the cluster for unschedulable pods, and when it
+      finds one, asks: <em>which of my node groups could host this pod, and would scaling that group
+      up by one help?</em> If yes, it adjusts the ASG's <code>desiredCapacity</code>. The ASG does
+      the actual work of launching an instance.
+    </p>
+
+    <p>
+      It works. It has worked for years. Every problem with it stems from the ASG indirection.
+    </p>
+
+    <h3>Why the ASG indirection hurts</h3>
+
+    <ul>
+      <li><strong>Slow.</strong> CA decides &rarr; ASG launches &rarr; instance boots &rarr; kubelet
+        joins &rarr; CNI assigns IPs &rarr; pod schedules. The ASG step adds noticeable seconds and
+        contributes to the multi-minute scale-up times most CA-based clusters live with.</li>
+      <li><strong>Coarse instance selection.</strong> An ASG is one instance type. If your pod needs
+        4 CPU and 8 GB, and the only ASG that fits is <code>m5.16xlarge</code> because that's what
+        someone provisioned, CA will faithfully launch a 64-vCPU machine for one pod. The right
+        answer was probably a <code>c6i.xlarge</code>, but CA can't choose; it can only scale what
+        exists.</li>
+      <li><strong>Bad bin-packing.</strong> CA does not look at the whole cluster's free space. It
+        looks at the pod, picks a node group, scales it. The cluster ends up fragmented &mdash;
+        many half-empty nodes &mdash; and there is no symmetric &ldquo;wait, I could pack these
+        better&rdquo; pass.</li>
+      <li><strong>Awkward node lifecycles.</strong> Scaling down asks the ASG to terminate instances;
+        the ASG picks which by its own rules; CA tries to influence by tainting first. The
+        coordination is fiddly.</li>
+    </ul>
+
+    <p>
+      In a fintech with bursty traffic and per-second AWS billing, CA's slowness is a real cost and
+      its bin-packing is a real waste. Karpenter was built to attack both.
+    </p>
+
+    <h2>The premise of Karpenter</h2>
+
+    <p>
+      Karpenter is a controller (written in Go, an operator like everything else in your stack) that
+      bypasses the ASG entirely. It talks directly to the EC2 RunInstances API. Its premise:
+    </p>
+
+    <blockquote>
+      Don't pick from pre-defined node groups. Pick the instance that fits, from the entire EC2 catalogue, on demand.
+    </blockquote>
+
+    <p>
+      Concretely, Karpenter watches unschedulable pods. When it finds one (or a batch of them), it
+      simulates: given these pods' requests, taints, affinities, zones, architecture, what is the
+      <em>cheapest single instance</em> that would host the largest subset? It picks that instance
+      type, launches it, and waits for the kubelet to register. The pods schedule within seconds of
+      the node becoming Ready.
+    </p>
+
+    <p>
+      The flow is dramatically tighter:
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 720 220" xmlns="http://www.w3.org/2000/svg">
+        <!-- top: CA flow -->
+        <g transform="translate(20,20)">
+          <text class="lbl-em" x="0" y="-4">Cluster Autoscaler  · ~3–5 min</text>
+          <rect class="box" x="0"   y="0" width="100" height="32" rx="2"/>
+          <text class="lbl" x="10" y="20">pod Pending</text>
+          <rect class="box" x="110" y="0" width="90" height="32" rx="2"/>
+          <text class="lbl" x="120" y="20">CA picks ASG</text>
+          <rect class="box" x="210" y="0" width="90" height="32" rx="2"/>
+          <text class="lbl" x="220" y="20">ASG launches</text>
+          <rect class="box" x="310" y="0" width="100" height="32" rx="2"/>
+          <text class="lbl" x="320" y="20">instance boots</text>
+          <rect class="box" x="420" y="0" width="100" height="32" rx="2"/>
+          <text class="lbl" x="430" y="20">node joins</text>
+          <rect class="box" x="530" y="0" width="100" height="32" rx="2"/>
+          <text class="lbl" x="540" y="20">pod runs</text>
+
+          <line class="arr" x1="100" y1="16" x2="110" y2="16"/>
+          <line class="arr" x1="200" y1="16" x2="210" y2="16"/>
+          <line class="arr" x1="300" y1="16" x2="310" y2="16"/>
+          <line class="arr" x1="410" y1="16" x2="420" y2="16"/>
+          <line class="arr" x1="520" y1="16" x2="530" y2="16"/>
+        </g>
+
+        <!-- separator -->
+        <line x1="20" y1="92" x2="700" y2="92" stroke="var(--rule)" stroke-dasharray="2 4"/>
+
+        <!-- bottom: Karpenter flow -->
+        <g transform="translate(20,118)">
+          <text class="lbl-em" x="0" y="-4" style="fill:var(--terra-deep)">Karpenter  · ~60–90 s · cheapest fit</text>
+          <rect class="box-em" x="0"   y="0" width="100" height="32" rx="2"/>
+          <text class="lbl" x="10" y="20">pod Pending</text>
+          <rect class="box-em" x="110" y="0" width="180" height="32" rx="2"/>
+          <text class="lbl" x="120" y="20">Karpenter picks instance type</text>
+          <rect class="box-em" x="300" y="0" width="160" height="32" rx="2"/>
+          <text class="lbl" x="310" y="20">EC2 RunInstances directly</text>
+          <rect class="box-em" x="470" y="0" width="100" height="32" rx="2"/>
+          <text class="lbl" x="480" y="20">node joins</text>
+          <rect class="box-em" x="580" y="0" width="100" height="32" rx="2"/>
+          <text class="lbl" x="590" y="20">pod runs</text>
+
+          <line class="arr-em" x1="100" y1="16" x2="110" y2="16"/>
+          <line class="arr-em" x1="290" y1="16" x2="300" y2="16"/>
+          <line class="arr-em" x1="460" y1="16" x2="470" y2="16"/>
+          <line class="arr-em" x1="570" y1="16" x2="580" y2="16"/>
+        </g>
+      </svg>
+      <figcaption><span class="label">Fig. 07.1</span><span>Karpenter removes the ASG hop and chooses the instance shape to fit the pod, not the other way around.</span></figcaption>
+    </figure>
+
+    <h2>The two CRDs: NodePool and NodeClass</h2>
+
+    <p>
+      Karpenter's API is two custom resources you should be able to read fluently.
+    </p>
+
+    <ul>
+      <li><strong>NodePool.</strong> The <em>policy</em>: which instance types are acceptable, which
+        AZs, which capacity types (spot / on-demand), what limits apply, what taints to put on the
+        nodes it provisions. This is the document operators tune.</li>
+      <li><strong>EC2NodeClass.</strong> The <em>provider details</em>: AMI family, subnet selector,
+        security group selector, IAM instance profile, user-data, EBS root-volume size. This is the
+        AWS-specific config the NodePool refers to.</li>
+    </ul>
+
+    <p>
+      A working pair, lightly annotated:
+    </p>
+
+    <pre class="code"><span class="filename">a NodePool tuned for general-purpose backend services</span><span class="k">apiVersion</span>: karpenter.sh/v1
+<span class="k">kind</span>: NodePool
+<span class="k">metadata</span>:
+  <span class="k">name</span>: general-purpose
+<span class="k">spec</span>:
+  <span class="k">template</span>:
+    <span class="k">metadata</span>:
+      <span class="k">labels</span>:
+        <span class="k">workload-class</span>: <span class="s">general</span>
+    <span class="k">spec</span>:
+      <span class="k">nodeClassRef</span>:                       <span class="c"># points at the EC2NodeClass below</span>
+        <span class="k">group</span>: karpenter.k8s.aws
+        <span class="k">kind</span>: EC2NodeClass
+        <span class="k">name</span>: default
+      <span class="k">requirements</span>:                       <span class="c"># the "shop within" set</span>
+        - { <span class="k">key</span>: karpenter.k8s.aws/instance-category, <span class="k">operator</span>: In,    <span class="k">values</span>: [c, m, r] }
+        - { <span class="k">key</span>: karpenter.k8s.aws/instance-generation, <span class="k">operator</span>: Gt, <span class="k">values</span>: ["5"] }
+        - { <span class="k">key</span>: karpenter.k8s.aws/instance-size,     <span class="k">operator</span>: NotIn, <span class="k">values</span>: [nano, micro, small] }
+        - { <span class="k">key</span>: kubernetes.io/arch,                   <span class="k">operator</span>: In,    <span class="k">values</span>: [amd64] }
+        - { <span class="k">key</span>: karpenter.sh/capacity-type,           <span class="k">operator</span>: In,    <span class="k">values</span>: [on-demand, spot] }
+        - { <span class="k">key</span>: topology.kubernetes.io/zone,          <span class="k">operator</span>: In,    <span class="k">values</span>: [eu-west-2a, eu-west-2b, eu-west-2c] }
+      <span class="k">expireAfter</span>: 720h                    <span class="c"># nodes recycle after 30 days</span>
+  <span class="k">limits</span>:
+    <span class="k">cpu</span>: 1000                              <span class="c"># cap the pool at 1000 vCPU</span>
+  <span class="k">disruption</span>:
+    <span class="k">consolidationPolicy</span>: WhenEmptyOrUnderutilized
+    <span class="k">consolidateAfter</span>: 30s                  <span class="c"># wait 30s of idle before consolidating</span>
+    <span class="k">budgets</span>:
+      - { <span class="k">nodes</span>: "10%" }                   <span class="c"># disrupt at most 10% of nodes at once</span></pre>
+
+    <pre class="code"><span class="filename">the matching EC2NodeClass</span><span class="k">apiVersion</span>: karpenter.k8s.aws/v1
+<span class="k">kind</span>: EC2NodeClass
+<span class="k">metadata</span>:
+  <span class="k">name</span>: default
+<span class="k">spec</span>:
+  <span class="k">amiFamily</span>: AL2023
+  <span class="k">role</span>: <span class="s">KarpenterNodeRole-redpin-eks</span>     <span class="c"># IAM role for the node</span>
+  <span class="k">subnetSelectorTerms</span>:
+    - <span class="k">tags</span>: { <span class="k">karpenter.sh/discovery</span>: redpin-eks }
+  <span class="k">securityGroupSelectorTerms</span>:
+    - <span class="k">tags</span>: { <span class="k">karpenter.sh/discovery</span>: redpin-eks }
+  <span class="k">blockDeviceMappings</span>:
+    - <span class="k">deviceName</span>: /dev/xvda
+      <span class="k">ebs</span>:
+        <span class="k">volumeSize</span>: 100Gi
+        <span class="k">volumeType</span>: gp3
+        <span class="k">encrypted</span>: true</pre>
+
+    <p>
+      The <code>requirements</code> block is the most important thing on the page. It is a set of
+      label-key constraints expressed in the same vocabulary as pod nodeAffinity. Karpenter
+      <em>intersects</em> the NodePool requirements with the pod's affinity constraints and shops
+      within the resulting set. If a pod asks for arm64 and your NodePool says amd64-only, that pod
+      will never trigger this pool.
+    </p>
+
+    <h2>How instance selection actually works</h2>
+
+    <p>
+      You give Karpenter a range; it picks the optimum. The optimisation:
+    </p>
+
+    <ol>
+      <li>Collect the batch of unschedulable pods (it doesn't decide on one pod at a time).</li>
+      <li>Enumerate the instance types that satisfy every pod's constraints and the NodePool's
+        requirements.</li>
+      <li>For each candidate, simulate scheduling: would this instance, with its CPU, memory, ENI
+        capacity, and pod-density limit, fit some subset of the pending pods?</li>
+      <li>Score by AWS price (on-demand or spot, as configured) per &ldquo;pod packed.&rdquo;</li>
+      <li>Pick the best, RunInstances, and bind the simulated pods to the new node.</li>
+    </ol>
+
+    <p>
+      The implication: a single Karpenter cycle can launch one node and schedule ten pods on it. It
+      is intentionally batchy. It is also explicit about why it picked what it picked &mdash;
+      <code>karpenter</code>'s logs and events on the NodeClaim object explain instance choice and
+      price.
+    </p>
+
+    <h3>Spot, weighted, and the diversification trick</h3>
+
+    <p>
+      For spot capacity, Karpenter uses the AWS &ldquo;<em>price-capacity-optimized</em>&rdquo;
+      allocation strategy, which picks among instance types most likely to remain available rather
+      than purely cheapest. That is why you should keep <code>instance-category</code> and
+      <code>instance-size</code> ranges broad: more diversity means lower spot interruption rate.
+    </p>
+
+    <p>
+      A common pattern is two NodePools with different weights:
+    </p>
+
+    <ul>
+      <li>A spot-preferred NodePool, weight 100, for any pod that tolerates spot.</li>
+      <li>An on-demand NodePool, weight 10, as fallback.</li>
+    </ul>
+
+    <p>
+      Karpenter tries higher-weight NodePools first. If a pod cannot land on spot (no acceptable
+      instance, or no tolerations), it spills into on-demand.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; over-constraining the NodePool</p>
+      <p>
+        Every constraint you add narrows the instance shopping set. The seductive failure mode is
+        adding &ldquo;<code>instance-family: m5</code>&rdquo; thinking you'll get consistent
+        performance &mdash; and now spot interruption rate triples because Karpenter has one family
+        to choose from. The right default is broad: a few categories (<code>c, m, r</code>), a
+        generation floor, an architecture, and the AZ list. Let Karpenter pick the size.
+      </p>
+    </aside>
+
+    <h2>Consolidation &mdash; the part that pays the rent</h2>
+
+    <p>
+      Scaling up is the obvious half. The interesting half is consolidation: Karpenter constantly
+      asks itself <em>could this cluster's pods fit on a cheaper set of nodes?</em> If yes, it
+      schedules a disruption:
+    </p>
+
+    <ul>
+      <li><strong>Empty.</strong> A node has no pods; terminate it.</li>
+      <li><strong>Replace.</strong> A node could be replaced by a smaller, cheaper one that still
+        fits its pods; cordon the original, launch the replacement, drain the original.</li>
+      <li><strong>Delete with consolidation.</strong> Two half-full nodes could become one full node;
+        drain one onto the other and delete it.</li>
+    </ul>
+
+    <p>
+      This runs continuously. A cluster with bursty traffic and good consolidation policy oscillates
+      between &ldquo;just enough&rdquo; and &ldquo;just enough plus one,&rdquo; instead of accreting
+      half-empty nodes the way CA-based clusters do.
+    </p>
+
+    <p>
+      The <code>consolidationPolicy</code> values worth knowing:
+    </p>
+
+    <ul>
+      <li><code>WhenEmpty</code> &mdash; only deprovision empty nodes. Conservative.</li>
+      <li><code>WhenEmptyOrUnderutilized</code> &mdash; also actively replace or merge. This is the
+        Karpenter v1 default and the right choice for cost-sensitive clusters.</li>
+    </ul>
+
+    <h3>Disruption budgets</h3>
+
+    <p>
+      A Karpenter <code>disruption.budgets</code> entry says &ldquo;at most this many nodes may be
+      voluntarily disrupted at once.&rdquo; This protects you from Karpenter deciding 40 nodes can
+      be consolidated and trying to cycle them simultaneously. <code>"10%"</code> or
+      <code>nodes: "1"</code> are both reasonable starting points. Combined with
+      PodDisruptionBudgets at the workload level (chapter 4), disruption is gated at two layers.
+    </p>
+
+    <p>
+      You can also schedule windows: &ldquo;no voluntary disruption during business hours.&rdquo;
+    </p>
+
+    <pre class="code"><span class="k">budgets</span>:
+  - <span class="k">nodes</span>: "10%"
+  - <span class="k">nodes</span>: "0"
+    <span class="k">schedule</span>: "0 9 * * mon-fri"
+    <span class="k">duration</span>: 9h
+    <span class="k">reasons</span>: [Underutilized]</pre>
+
+    <p>
+      Read: &ldquo;normally 10% can churn; weekdays 09:00&ndash;18:00, allow none for
+      underutilization-driven disruption.&rdquo; Empty-node deletion still happens because that
+      reason is not listed.
+    </p>
+
+    <h2>The pieces in motion</h2>
+
+    <p>
+      Walking through a realistic Red Pin scenario: a marketing campaign drives a 4&times; spike in
+      payments traffic at 11:00 UTC. HPA on the <code>payments</code> Deployment scales replicas
+      from 6 to 24. The new 18 pods are <code>Pending</code> &mdash; the existing nodes don't have
+      room. Karpenter sees them, batches by their constraints (<code>amd64</code>, on-demand
+      tolerated, any of zones <code>a/b/c</code>), simulates, picks a
+      <code>m6i.4xlarge</code> for one batch (because that fits the most pods cheapest), and a
+      <code>c6i.2xlarge</code> for a smaller batch in another AZ. RunInstances; nodes Ready in ~60
+      seconds; pods bind and start. After the campaign ends at 13:00 the HPA scales replicas back
+      down, pods leave, nodes become underutilised, and within a few minutes Karpenter consolidates
+      them away.
+    </p>
+
+    <p>
+      The same scenario on CA: ASG-bound waits, instance choices locked to whatever the ASG was
+      defined as, no graceful consolidation when traffic subsides. The difference shows up on the
+      bill.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; Karpenter cannot scale below your DaemonSets</p>
+      <p>
+        Every node Karpenter provisions has to host the DaemonSets the platform requires (the CNI,
+        kube-proxy, the EBS CSI node plugin, the logging agent, the mesh data plane image cache, the
+        APM agent). Their resource requests count against the node's allocatable. On a small node
+        type, DaemonSet overhead can be 40&ndash;60% of the node before any application pod runs.
+        This makes &ldquo;just use t3.small&rdquo; a false economy on EKS. Reasonable floors are
+        <code>m6i.large</code> for general workloads.
+      </p>
+    </aside>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; subnet IP planning, again</p>
+      <p>
+        Karpenter can scale faster than your VPC subnets can supply pod IPs. If the worker subnets
+        are too small, Karpenter will provision a node that comes up but cannot host pods because
+        the VPC CNI runs out of IPs. The symptom is fresh nodes Ready but pods stuck in
+        <code>ContainerCreating</code>. This is one of the most embarrassing scaling failures you can
+        ship, and the fix is generously sized subnets and prefix delegation enabled on the CNI
+        (chapter 5).
+      </p>
+    </aside>
+
+    <h2>When Karpenter is not the right answer</h2>
+
+    <p>
+      A short and honest list:
+    </p>
+
+    <ul>
+      <li>Tiny clusters where you'd rather pay 30% extra for the simplicity of two fixed node groups.</li>
+      <li>Workloads that need extremely specific instance type behaviour you cannot encode &mdash; for
+        example, Intel-AVX-512-specific cryptographic code that breaks on AMD. Pin via a NodePool
+        requirement, but if &ldquo;the right node&rdquo; is one SKU, ASGs are simpler.</li>
+      <li>Compliance environments where every new node must be approved before joining. Karpenter
+        launching instances at will conflicts with that model.</li>
+    </ul>
+
+    <p>
+      In all other cases, Karpenter pays for itself in lower idle and faster scale-up, and the
+      operational complexity is small &mdash; it's two CRDs.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Karpenter is one of the load-bearing pieces of the platform you took for granted. Expect to
+        find a small number of NodePools, each with a clear purpose: a general pool for backend
+        services on spot, an on-demand pool as fallback, perhaps a memory-optimized pool for a
+        specific service, possibly a dedicated pool for a heavy ML or batch workload. The
+        <code>karpenter.sh/discovery</code> tags on your VPC subnets and security groups are what
+        the EC2NodeClass uses to find them &mdash; the Terraform that tags the VPC and the Helm chart
+        that installs Karpenter are usually in different repos.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 08</h2>
+
+    <ol>
+      <li>Karpenter watches unschedulable pods, picks an instance type that fits, and launches it via
+        EC2 directly. There is no ASG.</li>
+      <li>Two CRDs: NodePool (policy) and EC2NodeClass (provider config).</li>
+      <li>Constrain broadly &mdash; categories and generations, not single instance types &mdash; or
+        you defeat the model.</li>
+      <li>Consolidation is the cost win. Tune it conservatively at first; widen it once you trust the
+        disruption budgets.</li>
+      <li>Karpenter scales nodes; KEDA (next) scales pods. They compose: KEDA creates more pods,
+        Karpenter creates more nodes for them.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, list your Karpenter NodePools (<code>kubectl get nodepools.karpenter.sh</code>)
+        and pick one. Look at its <code>requirements</code> and predict, before running, what
+        instance type Karpenter would buy for a small Spring Boot pod. Then create a deployment with
+        an obviously over-large resource request &mdash; say <code>requests.cpu: 7</code> &mdash; and
+        watch a NodeClaim appear (<code>kubectl get nodeclaims -w</code>). The NodeClaim's events
+        will tell you the chosen instance type and price. Delete the deployment and watch the node
+        get consolidated away once <code>consolidateAfter</code> elapses.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-06-scheduling.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Scheduling &amp; the Resource Model</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-08-keda.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Workload Scaling &mdash; HPA &rarr; KEDA</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

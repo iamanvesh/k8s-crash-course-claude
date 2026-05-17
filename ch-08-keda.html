@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.08 — Workload Scaling, KEDA</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="08">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 08 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 08</span><span class="dot"></span><span>Part Three · Elasticity <span class="tag tag--redpin">Red Pin</span></span></p>
+    <h1 class="chapter-title">Workload scaling.<br>From HPA to <em>KEDA</em>.</h1>
+    <p class="chapter-deck">CPU is a poor proxy for an event-driven workload. The pod count for a Kafka consumer should track lag, not utilisation.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      The default scaler &mdash; HorizontalPodAutoscaler &mdash; speaks one language: percentage of
+      requested CPU or memory. That is fine for an HTTP service whose load is roughly
+      compute-proportional. For a Kafka consumer, an SQS poller, a cron-driven worker, a webhook-replay
+      job? CPU is downstream of the thing you actually care about. KEDA exists to scale on the thing
+      you actually care about.
+    </p>
+
+    <h2>What HPA does, and where it stops</h2>
+
+    <p>
+      The HorizontalPodAutoscaler is a built-in controller. It reads metrics from the
+      <em>metrics-server</em> (a cluster-scope component that polls kubelets every 15 seconds for
+      CPU and memory usage) and adjusts a Deployment's <code>replicas</code> field to keep
+      utilisation near a target.
+    </p>
+
+    <pre class="code"><span class="filename">a basic CPU-driven HPA</span><span class="k">apiVersion</span>: autoscaling/v2
+<span class="k">kind</span>: HorizontalPodAutoscaler
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments
+<span class="k">spec</span>:
+  <span class="k">scaleTargetRef</span>:
+    <span class="k">apiVersion</span>: apps/v1
+    <span class="k">kind</span>: Deployment
+    <span class="k">name</span>: payments
+  <span class="k">minReplicas</span>: 3
+  <span class="k">maxReplicas</span>: 30
+  <span class="k">metrics</span>:
+    - <span class="k">type</span>: Resource
+      <span class="k">resource</span>:
+        <span class="k">name</span>: cpu
+        <span class="k">target</span>: { <span class="k">type</span>: Utilization, <span class="k">averageUtilization</span>: 60 }</pre>
+
+    <p>
+      The HPA wakes up every 15 seconds, checks current CPU as a percentage of the pod's
+      <code>requests.cpu</code> (note: <em>requests</em>, not limits &mdash; another reason to set
+      requests honestly), and picks a new replica count using a simple ratio formula:
+    </p>
+
+    <pre class="code">newReplicas = ceil( currentReplicas × currentUtilisation / targetUtilisation )</pre>
+
+    <p>
+      This works for stateless HTTP services where CPU is genuinely the constrained resource. It
+      fails in several real situations:
+    </p>
+
+    <ul>
+      <li><strong>Consumers that block on external systems.</strong> A Kafka consumer waiting on a
+        downstream API is barely using CPU. Lag is growing. HPA sees flat CPU; replicas stay flat;
+        the queue grows; eventually someone pages.</li>
+      <li><strong>Workloads with quiet periods.</strong> An end-of-day batch worker uses zero CPU at
+        14:00 and 100% CPU at 02:00. HPA can scale down to <code>minReplicas</code>, but not to
+        zero.</li>
+      <li><strong>Scheduled load.</strong> You know a campaign starts at 09:00 Monday. CPU at 08:55
+        is unremarkable. HPA's reactive nature means you don't pre-warm.</li>
+      <li><strong>Custom signals.</strong> Anything other than CPU and memory requires the
+        custom-metrics API, which means standing up Prometheus + adapter + careful config, and
+        you've just built a fragile half of what KEDA does.</li>
+    </ul>
+
+    <h2>What KEDA actually is</h2>
+
+    <p>
+      KEDA &mdash; Kubernetes Event-Driven Autoscaling &mdash; is an operator. Two CRDs:
+      <code>ScaledObject</code> (the autoscaling intent, attached to a Deployment) and
+      <code>TriggerAuthentication</code> (how to authenticate to the external system being polled).
+    </p>
+
+    <p>
+      The trick of KEDA's design is that <em>it doesn't replace the HPA</em>. KEDA's operator creates
+      an HPA for you, then runs a separate process &mdash; the &ldquo;metrics adapter&rdquo; &mdash;
+      that exposes external metrics (Kafka lag, SQS queue depth, etc.) on the
+      <code>external.metrics.k8s.io</code> API. The HPA reads those metrics through the standard
+      Kubernetes metrics pipeline and adjusts replicas. KEDA is the bridge, not the scaler.
+    </p>
+
+    <p>
+      Two practical implications. First: every HPA invariant you know still holds &mdash; the same
+      ratio formula, the same stabilisation windows, the same coordination with the deployment
+      controller. KEDA just feeds it richer numbers. Second: KEDA can do one thing the HPA cannot do
+      directly: <strong>scale to zero</strong>. When the metric is below an activation threshold,
+      KEDA removes the HPA entirely and sets <code>replicas: 0</code> on the Deployment. When the
+      metric crosses back above, KEDA reinstates the HPA and lets it scale up.
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 720 280" xmlns="http://www.w3.org/2000/svg">
+        <!-- left: external sources -->
+        <g transform="translate(20,30)">
+          <text class="lbl-em" x="0" y="-6">external systems</text>
+          <rect class="box" x="0" y="0" width="140" height="32" rx="2"/>
+          <text class="lbl" x="70" y="20" text-anchor="middle">Kafka (MSK)</text>
+          <rect class="box" x="0" y="42" width="140" height="32" rx="2"/>
+          <text class="lbl" x="70" y="62" text-anchor="middle">SQS</text>
+          <rect class="box" x="0" y="84" width="140" height="32" rx="2"/>
+          <text class="lbl" x="70" y="104" text-anchor="middle">CloudWatch</text>
+          <rect class="box" x="0" y="126" width="140" height="32" rx="2"/>
+          <text class="lbl" x="70" y="146" text-anchor="middle">Prometheus</text>
+          <rect class="box" x="0" y="168" width="140" height="32" rx="2"/>
+          <text class="lbl" x="70" y="188" text-anchor="middle">cron</text>
+        </g>
+
+        <!-- middle: KEDA -->
+        <g transform="translate(220,40)">
+          <rect class="box-em" x="0" y="0" width="200" height="180" rx="3"/>
+          <text class="lbl-em" x="100" y="22" text-anchor="middle">KEDA operator</text>
+          <text class="lbl" x="100" y="44" text-anchor="middle">polls scaler triggers</text>
+
+          <rect class="box" x="20" y="62" width="160" height="36" rx="2"/>
+          <text class="lbl" x="100" y="78" text-anchor="middle">creates / updates HPA</text>
+          <text class="lbl" x="100" y="92" text-anchor="middle" style="fill:var(--ink-faint)">for the ScaledObject</text>
+
+          <rect class="box" x="20" y="108" width="160" height="36" rx="2"/>
+          <text class="lbl" x="100" y="124" text-anchor="middle">metrics adapter exposes</text>
+          <text class="lbl" x="100" y="138" text-anchor="middle" style="fill:var(--ink-faint)">external.metrics.k8s.io</text>
+
+          <rect class="box" x="20" y="152" width="160" height="22" rx="2"/>
+          <text class="lbl" x="100" y="167" text-anchor="middle">scale to zero / from zero</text>
+        </g>
+
+        <!-- right: workload + HPA + scheduler -->
+        <g transform="translate(490,30)">
+          <text class="lbl-em" x="0" y="-6">workload</text>
+          <rect class="box" x="0" y="0" width="190" height="36" rx="2"/>
+          <text class="lbl" x="95" y="20" text-anchor="middle">HPA (autoscaling/v2)</text>
+          <text class="lbl" x="95" y="33" text-anchor="middle" style="fill:var(--ink-faint)">reads external metrics</text>
+
+          <rect class="box-em" x="0" y="48" width="190" height="46" rx="2"/>
+          <text class="lbl-em" x="95" y="70" text-anchor="middle">Deployment</text>
+          <text class="lbl" x="95" y="86" text-anchor="middle">replicas patched here</text>
+
+          <rect class="box" x="0" y="106" width="190" height="46" rx="2"/>
+          <text class="lbl" x="95" y="126" text-anchor="middle">pods scheduled normally</text>
+          <text class="lbl" x="95" y="142" text-anchor="middle" style="fill:var(--ink-faint)">Karpenter scales nodes if needed</text>
+        </g>
+
+        <!-- arrows -->
+        <path class="arr-em" d="M 160 100 H 218"/>
+        <polygon points="226,100 216,95 216,105" fill="var(--terra)"/>
+        <path class="arr-em" d="M 420 90 H 488"/>
+        <polygon points="496,90 486,85 486,95" fill="var(--terra)"/>
+        <path class="arr dash" d="M 488 70 Q 460 50 420 50"/>
+        <text class="lbl" x="435" y="42">creates</text>
+      </svg>
+      <figcaption><span class="label">Fig. 08.1</span><span>KEDA polls external systems, publishes them as Kubernetes metrics, and shepherds an HPA that scales the workload.</span></figcaption>
+    </figure>
+
+    <h2>The ScaledObject &mdash; the unit you write</h2>
+
+    <p>
+      A concrete Red Pin-flavoured example: a Kafka consumer reading the <code>payment-events</code>
+      topic. We want one pod per a-few-thousand-message-lag, with a minimum of 2 (for HA) and a
+      maximum of 40.
+    </p>
+
+    <pre class="code"><span class="filename">scaling a Kafka consumer on lag</span><span class="k">apiVersion</span>: keda.sh/v1alpha1
+<span class="k">kind</span>: ScaledObject
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payment-events-consumer
+  <span class="k">namespace</span>: payments
+<span class="k">spec</span>:
+  <span class="k">scaleTargetRef</span>:
+    <span class="k">apiVersion</span>: apps/v1
+    <span class="k">kind</span>: Deployment
+    <span class="k">name</span>: payment-events-consumer
+  <span class="k">pollingInterval</span>: 15            <span class="c"># how often KEDA hits Kafka</span>
+  <span class="k">cooldownPeriod</span>: 120             <span class="c"># wait this long before scaling DOWN</span>
+  <span class="k">minReplicaCount</span>: 2              <span class="c"># floor (cannot be 0 here, see below)</span>
+  <span class="k">maxReplicaCount</span>: 40
+  <span class="k">triggers</span>:
+    - <span class="k">type</span>: kafka
+      <span class="k">metadata</span>:
+        <span class="k">bootstrapServers</span>: <span class="s">b-1.msk.eu-west-2.amazonaws.com:9098</span>
+        <span class="k">consumerGroup</span>:    payments-consumer
+        <span class="k">topic</span>:            payment-events
+        <span class="k">lagThreshold</span>:     "5000"     <span class="c"># target: ≤ 5k msgs lag per pod</span>
+        <span class="k">offsetResetPolicy</span>: latest
+        <span class="k">sasl</span>:             aws_msk_iam
+        <span class="k">tls</span>:              enable
+        <span class="k">awsRegion</span>:        eu-west-2
+      <span class="k">authenticationRef</span>:
+        <span class="k">name</span>: msk-iam-auth</pre>
+
+    <p>
+      Read it field by field:
+    </p>
+
+    <ul>
+      <li><code>scaleTargetRef</code> &mdash; the Deployment to scale.</li>
+      <li><code>pollingInterval</code> &mdash; how often KEDA queries Kafka. 15 seconds is the default
+        and usually fine. Lower if your traffic spikes faster than that; higher if you're worried
+        about Kafka load.</li>
+      <li><code>cooldownPeriod</code> &mdash; <em>after</em> the metric drops, how long before
+        scaling down. Critical: too aggressive and you flap; too lazy and you waste pods.</li>
+      <li><code>minReplicaCount</code> / <code>maxReplicaCount</code> &mdash; the bookends.</li>
+      <li><code>lagThreshold</code> &mdash; KEDA divides total lag by this and gets a desired
+        replica count. 5000 means &ldquo;each pod handles up to 5000 messages of lag.&rdquo;</li>
+      <li><code>authenticationRef</code> &mdash; how KEDA talks to Kafka. For MSK with IAM auth, it
+        uses your TriggerAuthentication, which probably uses an IRSA service account (chapter 12).</li>
+    </ul>
+
+    <h3>TriggerAuthentication &mdash; the secrets piece</h3>
+
+    <pre class="code"><span class="filename">IRSA-backed auth to MSK</span><span class="k">apiVersion</span>: keda.sh/v1alpha1
+<span class="k">kind</span>: TriggerAuthentication
+<span class="k">metadata</span>:
+  <span class="k">name</span>: msk-iam-auth
+  <span class="k">namespace</span>: payments
+<span class="k">spec</span>:
+  <span class="k">podIdentity</span>:
+    <span class="k">provider</span>: aws                   <span class="c"># use the service account's IRSA identity</span></pre>
+
+    <p>
+      The KEDA operator itself has an IRSA-bound service account with permission to call MSK's IAM
+      auth. The TriggerAuthentication tells KEDA &ldquo;use AWS pod identity when querying this
+      trigger.&rdquo; Other providers exist (Azure Workload Identity, GCP, plain Kubernetes secrets).
+      For MSK / SQS / Kinesis, IRSA is the right answer.
+    </p>
+
+    <h2>Scale-to-zero &mdash; the genuinely new capability</h2>
+
+    <p>
+      Set <code>minReplicaCount: 0</code>. KEDA polls the trigger; if the metric is below the
+      activation threshold (configurable per scaler), KEDA deletes the HPA and scales the
+      Deployment to zero. No pods, no cost. When the metric returns above threshold, KEDA recreates
+      the HPA and scales up from zero.
+    </p>
+
+    <p>
+      This is the right model for:
+    </p>
+
+    <ul>
+      <li>Webhooks that fire a few times a day.</li>
+      <li>End-of-day reconciliation jobs that need more than a CronJob can give them &mdash; e.g., a
+        consumer of an SQS DLQ that should only run when there are messages.</li>
+      <li>Per-environment dev workloads that should not cost money overnight.</li>
+    </ul>
+
+    <p>
+      It is the wrong model for:
+    </p>
+
+    <ul>
+      <li>Anything with a hard p99 latency SLO. Scaling from zero takes seconds (or tens of
+        seconds, with JVM warm-up) and the first request pays. For payments-critical paths, keep
+        <code>minReplicaCount &ge; 2</code>.</li>
+    </ul>
+
+    <h2>The scalers that actually matter at Red Pin</h2>
+
+    <p>
+      KEDA ships dozens of scalers. The relevant ones for a fintech:
+    </p>
+
+    <h3>Kafka (covered above)</h3>
+
+    <p>
+      The default and most useful. Lag-based scaling tracks the thing that actually matters &mdash;
+      how far behind real-time the consumer is. Caveats: lag-based scaling can oscillate. A burst of
+      messages triggers scale-up; pods catch up; cooldown elapses; scale-down; another burst; repeat.
+      Tune <code>cooldownPeriod</code> generously (120-300s) and consider averaging the lag metric
+      over a window.
+    </p>
+
+    <h3>AWS SQS</h3>
+
+    <pre class="code"><span class="k">triggers</span>:
+  - <span class="k">type</span>: aws-sqs-queue
+    <span class="k">metadata</span>:
+      <span class="k">queueURL</span>:    <span class="s">https://sqs.eu-west-2.amazonaws.com/123456/payments-dlq</span>
+      <span class="k">queueLength</span>: "30"                       <span class="c"># target: ≤30 messages per pod</span>
+      <span class="k">awsRegion</span>:   eu-west-2
+    <span class="k">authenticationRef</span>: { name: sqs-iam-auth }</pre>
+
+    <p>
+      Same pattern: target a per-pod queue depth, KEDA divides, HPA acts. SQS's
+      <code>ApproximateNumberOfMessages</code> metric is what KEDA polls. The cost of polling is
+      trivial.
+    </p>
+
+    <h3>Cron</h3>
+
+    <pre class="code"><span class="k">triggers</span>:
+  - <span class="k">type</span>: cron
+    <span class="k">metadata</span>:
+      <span class="k">timezone</span>: Europe/London
+      <span class="k">start</span>:    "0 9 * * 1-5"        <span class="c"># 09:00 Mon–Fri</span>
+      <span class="k">end</span>:      "0 18 * * 1-5"
+      <span class="k">desiredReplicas</span>: "10"</pre>
+
+    <p>
+      Pre-warm to 10 replicas during business hours, fall back to whatever your other triggers say
+      outside them. Cron triggers can compose with metric-based triggers: KEDA evaluates all
+      triggers and takes the <em>maximum</em>. So &ldquo;cron baseline of 10, scale higher if lag
+      demands it&rdquo; works.
+    </p>
+
+    <h3>Prometheus</h3>
+
+    <p>
+      The escape hatch. Anything you can query with PromQL becomes a scaling signal. Useful for
+      bespoke metrics like &ldquo;p95 latency above target&rdquo; or &ldquo;outbound 4xx rate from
+      provider X.&rdquo; The catch: you've now coupled your autoscaling to your monitoring system's
+      availability. Worth being explicit about as a dependency.
+    </p>
+
+    <h3>AWS CloudWatch</h3>
+
+    <p>
+      The non-Prometheus escape hatch on AWS. Scale on any CloudWatch metric, with the same caveat
+      &mdash; you've added a polling dependency.
+    </p>
+
+    <h2>KEDA + HPA composition</h2>
+
+    <p>
+      The interesting subtlety: you can still set HPA <code>behavior</code> rules through the
+      ScaledObject's <code>advanced.horizontalPodAutoscalerConfig</code>. This is how you get
+      stabilisation windows and scale-up/scale-down policies that aren't lag-flap-prone:
+    </p>
+
+    <pre class="code"><span class="k">advanced</span>:
+  <span class="k">horizontalPodAutoscalerConfig</span>:
+    <span class="k">behavior</span>:
+      <span class="k">scaleDown</span>:
+        <span class="k">stabilizationWindowSeconds</span>: 300   <span class="c"># 5 min before reducing</span>
+        <span class="k">policies</span>:
+          - { <span class="k">type</span>: Percent, <span class="k">value</span>: 20, <span class="k">periodSeconds</span>: 60 }
+      <span class="k">scaleUp</span>:
+        <span class="k">stabilizationWindowSeconds</span>: 0     <span class="c"># scale up immediately</span>
+        <span class="k">policies</span>:
+          - { <span class="k">type</span>: Percent, <span class="k">value</span>: 100, <span class="k">periodSeconds</span>: 30 }
+          - { <span class="k">type</span>: Pods,    <span class="k">value</span>: 4,   <span class="k">periodSeconds</span>: 30 }
+        <span class="k">selectPolicy</span>: Max</pre>
+
+    <p>
+      Read: &ldquo;scale up fast (double, or +4 pods every 30s, whichever is greater). Scale down
+      slow (at most 20% per minute, after a 5-minute stabilisation).&rdquo; This asymmetry &mdash;
+      respond to load fast, retreat slowly &mdash; is the right starting shape for almost all
+      production HPAs.
+    </p>
+
+    <h2>When to use HPA vs KEDA vs both</h2>
+
+    <ul>
+      <li><strong>HPA alone.</strong> Stateless HTTP API where CPU correlates with load. The simpler
+        thing. Use it.</li>
+      <li><strong>KEDA alone.</strong> Event-driven workloads: Kafka consumers, SQS pollers, batch
+        workers. Use the relevant scaler; HPA is invisible underneath.</li>
+      <li><strong>Both, on the same Deployment? No.</strong> KEDA owns the HPA. Having a manually
+        managed HPA and a ScaledObject pointing at the same Deployment is a race the KEDA operator
+        will eventually win in confusing ways.</li>
+      <li><strong>Multiple triggers in one ScaledObject.</strong> Yes &mdash; cron baseline plus
+        lag-based bursting, for example. KEDA aggregates.</li>
+    </ul>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; lag-based scaling and partition count</p>
+      <p>
+        Kafka parallelism is bounded by partition count. A topic with 12 partitions can be consumed
+        by at most 12 instances of the same consumer group; pods 13&ndash;40 will idle. If your
+        ScaledObject's <code>maxReplicaCount</code> exceeds the partition count, you waste pods. The
+        right answer is to increase partitions <em>and</em> the cap, but the partition count change
+        has to come first and the application has to be safe across the rebalance. KEDA cannot fix
+        this; the topic design is the limit.
+      </p>
+    </aside>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; scale-from-zero latency on JVM workloads</p>
+      <p>
+        A Spring Boot pod from cold start to ready is, even with CDS and tiered compilation, in the
+        tens of seconds. If your KEDA-scaled SQS consumer goes to zero overnight, the first message
+        the next morning may sit for 30&ndash;90 seconds before a pod is ready. That is fine for an
+        internal reconciliation job; not fine for anything customer-facing. Either keep a floor of
+        one replica, or use a lighter runtime for that specific consumer.
+      </p>
+    </aside>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        KEDA is almost certainly running in <code>keda</code> namespace with three components:
+        <code>keda-operator</code> (writes the HPA), <code>keda-metrics-apiserver</code> (the
+        external-metrics adapter), and <code>keda-admission-webhooks</code> (validates
+        ScaledObjects). Each one has an IRSA service account, and the IAM role attached to the
+        operator's SA is what every <code>podIdentity: aws</code> TriggerAuthentication ultimately
+        uses to read MSK/SQS/CloudWatch. The chain &mdash; pod &rarr; SA &rarr; IAM role &rarr; AWS
+        API &mdash; is the same as chapter 12 covers in detail.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 09</h2>
+
+    <ol>
+      <li>HPA scales on CPU/memory by default; KEDA is the bridge to everything else.</li>
+      <li>KEDA does not replace HPA &mdash; it manages one and feeds it external metrics. The same
+        ratio formula applies.</li>
+      <li>Scale-to-zero is KEDA-only; useful for bursty workloads, dangerous for latency-sensitive
+        ones.</li>
+      <li>Lag-based scaling needs a cooldown and stabilisation; otherwise it flaps.</li>
+      <li>KEDA + Karpenter compose cleanly: KEDA wants more pods, Karpenter wants more nodes for
+        them. Both pull on the same lever in opposite directions during a quiet period and the
+        cluster shrinks.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, find one ScaledObject &mdash; <code>kubectl get scaledobjects -A</code> &mdash;
+        and look at the HPA it created: <code>kubectl get hpa -n &lt;ns&gt;</code>. The HPA's
+        owner-reference points back at the ScaledObject. <code>kubectl describe</code> the HPA and
+        find &ldquo;<em>Current</em>&rdquo; vs &ldquo;<em>Target</em>&rdquo; under the metrics
+        section &mdash; those are the live lag (or queue depth, or whatever) values KEDA is feeding
+        the controller. Watching that field over a few minutes is the clearest demonstration of the
+        loop.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-07-karpenter.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Cluster Scaling &mdash; Karpenter</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-09-ingress-kong.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Ingress, Gateway API, and Kong</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

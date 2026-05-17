@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.05 — Networking Inside the Cluster</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="05">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 05 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 05</span><span class="dot"></span><span>Part Two · Workloads &amp; Substrate</span></p>
+    <h1 class="chapter-title">Networking <em>inside</em> the cluster.</h1>
+    <p class="chapter-deck">Services, kube-proxy, CoreDNS, and the specific shape AWS gives them via the VPC CNI.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      The Kubernetes networking model is a small set of guarantees and a large family of plugins that
+      satisfy them. The guarantees are the part you should commit to memory; the plugins are the part
+      you debug. The chapter walks both, with particular attention to the AWS VPC CNI &mdash; what
+      EKS uses by default &mdash; because that plugin has practical limits you will eventually run
+      into.
+    </p>
+
+    <h2>The three rules of cluster networking</h2>
+
+    <p>
+      Kubernetes commits to three properties about IP connectivity inside a cluster, and forbids
+      anyone from achieving them by NAT:
+    </p>
+
+    <ol>
+      <li>Every pod gets its own IP address.</li>
+      <li>Pods on the same node can reach each other on those IPs.</li>
+      <li>Pods on different nodes can reach each other on those IPs, without NAT.</li>
+    </ol>
+
+    <p>
+      That is it. Anything that implements those rules is a valid CNI plugin. There are many: Calico,
+      Cilium, Weave, Flannel, AWS VPC CNI, Azure CNI, GKE's. On EKS, the default is the AWS VPC CNI,
+      and the trick is interesting: it does not run an overlay. Instead, each pod gets a real VPC IP
+      from the secondary IP pool of an ENI on its node. Pod IPs are routable in your VPC.
+    </p>
+
+    <h3>Why &ldquo;no NAT&rdquo; matters</h3>
+
+    <p>
+      It means that a pod's source IP, as observed by another pod, is the pod's actual IP. No
+      translation tier in the middle. This is what makes mTLS workable (the cert can be tied to a pod
+      identity), what makes per-pod metrics possible, and what makes network policies enforceable.
+      Overlays like Flannel achieve this with VXLAN tunnels between nodes; the VPC CNI achieves it by
+      just using the underlying VPC.
+    </p>
+
+    <h2>Services &mdash; stable in front of ephemeral</h2>
+
+    <p>
+      Pod IPs are ephemeral. A pod restarts, gets rescheduled to a different node, gets a different
+      IP. You cannot connect to a pod by IP and expect that IP to mean the same thing five minutes
+      later. You need a stable name in front of the ever-changing set.
+    </p>
+
+    <p>
+      That stable thing is a <strong>Service</strong>. A Service has a <em>selector</em> (a label
+      selector that picks pods) and a virtual IP (the ClusterIP). When traffic hits the ClusterIP,
+      kube-proxy load-balances it across the currently selected, currently-ready pods.
+    </p>
+
+    <pre class="code"><span class="filename">a Service in front of the payments Deployment</span><span class="k">apiVersion</span>: v1
+<span class="k">kind</span>: Service
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments
+  <span class="k">namespace</span>: payments
+<span class="k">spec</span>:
+  <span class="k">selector</span>: { app: payments }
+  <span class="k">ports</span>:
+    - <span class="k">name</span>: http
+      <span class="k">port</span>: 80              <span class="c"># the Service port (clients use this)</span>
+      <span class="k">targetPort</span>: 8080      <span class="c"># the container port</span>
+  <span class="k">type</span>: ClusterIP           <span class="c"># default; in-cluster only</span></pre>
+
+    <p>
+      The selector is the join. The Service controller continuously watches pods matching the selector
+      and writes their IPs into an <code>EndpointSlice</code> object (the modern replacement for the
+      older <code>Endpoints</code> object). kube-proxy watches EndpointSlices and reprograms iptables
+      (or IPVS, or eBPF if you run Cilium) so that the ClusterIP DNATs to one of those backend IPs.
+    </p>
+
+    <p>
+      Three things to internalise:
+    </p>
+
+    <ul>
+      <li>The Service IP is a fiction. There is nothing listening on it. It is an iptables (or eBPF)
+        rule on every node that rewrites the destination to a real pod IP.</li>
+      <li>The Service has no idea what protocol you are using. It's an L4 load balancer. HTTP request
+        routing, retries, header rewrites &mdash; not Service's job. That's Ingress (chapter 9) and
+        mesh (chapter 10).</li>
+      <li>Selectors are evaluated dynamically. Add a pod with matching labels &mdash; it joins. Remove
+        the labels &mdash; it leaves. Readiness flips false &mdash; it temporarily leaves. The
+        EndpointSlice is the live membership.</li>
+    </ul>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 720 280" xmlns="http://www.w3.org/2000/svg">
+        <!-- client pod -->
+        <rect class="box" x="20" y="100" width="140" height="60" rx="3"/>
+        <text class="lbl-em" x="90" y="125" text-anchor="middle">client pod</text>
+        <text class="lbl" x="90" y="142" text-anchor="middle">curl http://payments</text>
+
+        <!-- DNS resolution -->
+        <g transform="translate(190,40)">
+          <rect class="box" x="0" y="0" width="180" height="58" rx="3"/>
+          <text class="lbl-em" x="90" y="22" text-anchor="middle">CoreDNS</text>
+          <text class="lbl" x="90" y="40" text-anchor="middle">payments.payments.svc</text>
+          <text class="lbl" x="90" y="54" text-anchor="middle" style="fill:var(--terra-deep)">→ 10.100.5.42</text>
+        </g>
+
+        <!-- service / iptables -->
+        <rect class="box-em" x="190" y="120" width="180" height="60" rx="3"/>
+        <text class="lbl-em" x="280" y="142" text-anchor="middle">Service ClusterIP</text>
+        <text class="lbl" x="280" y="160" text-anchor="middle">iptables/eBPF on every node</text>
+        <text class="lbl" x="280" y="174" text-anchor="middle" style="font-style:italic">no process listens here</text>
+
+        <!-- arrows -->
+        <path class="arr-em" d="M 160 130 H 188"/>
+        <polygon points="194,130 184,125 184,135" fill="var(--terra)"/>
+        <path class="arr dash" d="M 160 120 Q 180 85 192 69"/>
+        <text class="lbl" x="178" y="75">1. DNS</text>
+        <text class="lbl" x="180" y="116">2. TCP to ClusterIP</text>
+
+        <!-- pods -->
+        <g transform="translate(420,40)">
+          <rect class="box" x="0" y="0" width="120" height="44" rx="3"/>
+          <text class="lbl" x="60" y="20" text-anchor="middle">payments-a</text>
+          <text class="lbl" x="60" y="36" text-anchor="middle" style="fill:var(--ink-faint)">10.42.1.7</text>
+          <rect class="box" x="0" y="56" width="120" height="44" rx="3"/>
+          <text class="lbl" x="60" y="76" text-anchor="middle">payments-b</text>
+          <text class="lbl" x="60" y="92" text-anchor="middle" style="fill:var(--ink-faint)">10.42.1.8</text>
+          <rect class="box" x="0" y="112" width="120" height="44" rx="3"/>
+          <text class="lbl" x="60" y="132" text-anchor="middle">payments-c</text>
+          <text class="lbl" x="60" y="148" text-anchor="middle" style="fill:var(--ink-faint)">10.42.1.9</text>
+        </g>
+
+        <!-- arrows to pods -->
+        <path class="arr" d="M 370 145 Q 400 100 420 78"/>
+        <polygon points="420,78 412,82 416,72" fill="var(--ink-soft)"/>
+        <path class="arr" d="M 370 150 Q 400 145 420 138"/>
+        <polygon points="420,138 412,134 412,144" fill="var(--ink-soft)"/>
+        <path class="arr" d="M 370 155 Q 400 185 420 198"/>
+        <polygon points="420,198 414,190 422,190" fill="var(--ink-soft)"/>
+        <text class="lbl" x="378" y="115">3. DNAT to a pod IP</text>
+
+        <text class="lbl" x="582" y="180" style="font-style:italic;fill:var(--terra-deep)">EndpointSlice</text>
+        <text class="lbl" x="582" y="196">tracks membership;</text>
+        <text class="lbl" x="582" y="210">readiness gates it</text>
+      </svg>
+      <figcaption><span class="label">Fig. 05.1</span><span>DNS resolves a Service name to a ClusterIP; iptables DNATs to a pod; the EndpointSlice is the live membership list.</span></figcaption>
+    </figure>
+
+    <h3>The four Service types</h3>
+
+    <ul>
+      <li><strong>ClusterIP</strong> &mdash; the default. Only reachable inside the cluster.</li>
+      <li><strong>NodePort</strong> &mdash; allocates a port on every node (default range 30000-32767)
+        that maps to the Service. You almost never use this directly in production. It is
+        occasionally useful for cluster-external traffic from an outside load balancer that targets
+        node IPs.</li>
+      <li><strong>LoadBalancer</strong> &mdash; asks the cloud to provision a real load balancer
+        pointing at the Service. On EKS without the AWS LB Controller, this defaults to a classic
+        ELB; with the controller installed, it can be an NLB. We will talk about why you usually
+        don't use this either in chapter 9.</li>
+      <li><strong>ExternalName</strong> &mdash; a DNS CNAME alias. Lets you address an external
+        service (<code>aurora-primary.cluster.eu-west-2.rds.amazonaws.com</code>) by an in-cluster
+        name (<code>postgres.payments.svc.cluster.local</code>). Mostly a hygiene aid.</li>
+    </ul>
+
+    <h3>Headless Services</h3>
+
+    <p>
+      A Service with <code>clusterIP: None</code> is headless: instead of a single virtual IP, DNS
+      returns the set of pod IPs directly. Used by StatefulSets so that
+      <code>kafka-0.kafka.kafka.svc.cluster.local</code> resolves to that specific pod, not a load
+      balancer over the set. Also useful for clients that want to do their own load balancing
+      (gRPC clients with subchannel balancing, for example).
+    </p>
+
+    <h2>CoreDNS &mdash; the in-cluster DNS</h2>
+
+    <p>
+      CoreDNS is a normal Deployment in <code>kube-system</code> (two replicas by default). It
+      synthesises records from the Kubernetes API: every Service gets an A record, every named pod in
+      a headless Service gets an A record, every Service port gets an SRV record. The format is
+      consistent:
+    </p>
+
+    <pre class="code"><span class="filename">DNS conventions you will type a lot</span>payments                              <span class="c"># same namespace, short</span>
+payments.payments                     <span class="c"># cross-namespace, partial</span>
+payments.payments.svc                 <span class="c"># cross-namespace, type-qualified</span>
+payments.payments.svc.cluster.local   <span class="c"># fully qualified</span>
+
+kafka-0.kafka.kafka.svc.cluster.local <span class="c"># a specific pod in a headless Service</span></pre>
+
+    <p>
+      The kubelet writes <code>/etc/resolv.conf</code> inside every pod with a <code>search</code>
+      domain that lets the short forms work. The full FQDN with <code>cluster.local</code> at the end
+      is the unambiguous form. Inside Spring Boot configs and the like, prefer FQDNs &mdash; short
+      forms work but depend on the search path, which is easy to break.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; DNS &amp; the search path</p>
+      <p>
+        A short name like <code>payments</code> gets expanded by the resolver against five search
+        domains, each generating an actual DNS query. For an outbound HTTPS to
+        <code>api.stripe.com</code>, your pod will issue queries for
+        <code>api.stripe.com.payments.svc.cluster.local</code>,
+        <code>api.stripe.com.svc.cluster.local</code>, and so on, before finally trying
+        <code>api.stripe.com.</code> (with the trailing dot). This is a measurable performance
+        problem at high RPS. The fix is to use the trailing dot or set
+        <code>spec.dnsConfig.options: [{name: ndots, value: "1"}]</code> on the pod.
+      </p>
+    </aside>
+
+    <h2>kube-proxy &mdash; the data path</h2>
+
+    <p>
+      kube-proxy is the boring, important process that turns Service abstractions into actual packet
+      rewrites. It runs as a DaemonSet, watches Services and EndpointSlices, and reprograms one of
+      the kernel's packet-mangling mechanisms:
+    </p>
+
+    <ul>
+      <li><strong>iptables mode</strong> (default): one rule per backend, picked probabilistically.
+        Cheap per packet, painful to reprogram when there are tens of thousands of services. Most
+        EKS clusters run this happily up to a few thousand services.</li>
+      <li><strong>IPVS mode</strong>: uses the kernel's IPVS module for connection scheduling. Better
+        for very large clusters.</li>
+      <li><strong>eBPF mode</strong>: in setups with Cilium, eBPF programs do the same job in the
+        kernel's networking hooks, often replacing kube-proxy entirely.</li>
+    </ul>
+
+    <p>
+      In practical terms: kube-proxy is something you almost never tune as an application engineer.
+      Its existence matters because if it fell over on a node, every Service-targeting connection on
+      that node would stall.
+    </p>
+
+    <h2>The AWS VPC CNI &mdash; and its limits</h2>
+
+    <p>
+      This is the EKS-specific section. The AWS VPC CNI is responsible for handing each pod a real
+      VPC IP. It does that by attaching multiple <em>Elastic Network Interfaces</em> (ENIs) to the
+      EC2 instance &mdash; each ENI has a primary IP and a pool of secondary IPs &mdash; and
+      assigning one secondary IP to each pod.
+    </p>
+
+    <p>
+      The arithmetic determines the practical pod density on a node:
+    </p>
+
+    <ul>
+      <li>Each EC2 instance type has a fixed maximum ENI count (e.g., m5.large = 3 ENIs, m5.xlarge = 4).</li>
+      <li>Each ENI has a fixed IP capacity (e.g., m5.large ENI = 10 IPs).</li>
+      <li>One IP per ENI is consumed by the ENI itself.</li>
+      <li>The remaining IPs are available for pods, minus a few reserved by the CNI for warm
+        provisioning.</li>
+    </ul>
+
+    <p>
+      An m5.large can host ~27 pods. An m5.4xlarge, ~234. The number is enforced by the kubelet's
+      reported <code>allocatable.pods</code>, which Karpenter and the scheduler respect when packing.
+    </p>
+
+    <h3>Prefix delegation &mdash; the modern fix</h3>
+
+    <p>
+      The maths above is the legacy mode. The CNI also supports <em>prefix delegation</em>: instead of
+      handing each ENI a list of /32s, you ask for <code>/28</code>s (16 IPs each). This dramatically
+      increases the pod-IP capacity per ENI &mdash; an m5.large jumps from ~29 pods to ~110 &mdash;
+      and reduces the chance of the &ldquo;node has CPU/memory but no IPs&rdquo; failure mode. Enable
+      it with the <code>ENABLE_PREFIX_DELEGATION</code> env on the <code>aws-node</code> DaemonSet.
+      Whether your cluster runs it is a useful platform-team question to ask.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; IP exhaustion</p>
+      <p>
+        Two distinct exhaustion shapes. <em>Subnet</em> exhaustion: your worker-node subnets are too
+        small and you literally run out of IPs in the VPC; pods sit in <code>ContainerCreating</code>
+        with a CNI failure. <em>Per-node</em> exhaustion: the node has more pods scheduled than its
+        ENI capacity allows. Both are diagnosed the same way (the <code>aws-node</code> DaemonSet
+        logs are explicit). Subnet sizing for EKS should be generous &mdash; a /20 per AZ is a
+        reasonable floor for non-tiny clusters.
+      </p>
+    </aside>
+
+    <h2>NetworkPolicy &mdash; the firewall</h2>
+
+    <p>
+      By default, every pod can reach every other pod in the cluster. This is fine until it is not
+      &mdash; until you have a compliance reason to assert that the marketing service cannot reach
+      the payments database. <code>NetworkPolicy</code> is the answer.
+    </p>
+
+    <p>
+      A NetworkPolicy is a deny-list-by-omission firewall. The moment any policy selects a pod,
+      everything not explicitly allowed is denied. The policies are L3/L4 only (IP and port, no
+      HTTP); for L7 controls you need a mesh or an ingress with policy.
+    </p>
+
+    <pre class="code"><span class="filename">allow only the payments-api to talk to payments-db</span><span class="k">apiVersion</span>: networking.k8s.io/v1
+<span class="k">kind</span>: NetworkPolicy
+<span class="k">metadata</span>:
+  <span class="k">name</span>: db-only-from-api
+  <span class="k">namespace</span>: payments
+<span class="k">spec</span>:
+  <span class="k">podSelector</span>: { matchLabels: { app: payments-db } }
+  <span class="k">policyTypes</span>: [ Ingress ]
+  <span class="k">ingress</span>:
+    - <span class="k">from</span>:
+        - <span class="k">podSelector</span>: { matchLabels: { app: payments-api } }
+      <span class="k">ports</span>:
+        - { <span class="k">protocol</span>: TCP, <span class="k">port</span>: 5432 }</pre>
+
+    <p>
+      <strong>Important catch on EKS:</strong> the default AWS VPC CNI did not enforce NetworkPolicy
+      for years &mdash; you needed Calico-in-policy-only-mode or Cilium. Recent versions of the VPC
+      CNI added native NetworkPolicy support (you enable a controller and a node agent). Worth
+      confirming with your platform team which model your clusters use, because the manifest above is
+      legal in either case but only enforced if a controller is actually watching.
+    </p>
+
+    <h2>What to carry into Chapter 06</h2>
+
+    <ol>
+      <li>The cluster networking model is three rules. The plugin is variable; AWS uses real VPC IPs
+        via ENIs.</li>
+      <li>Pod IPs are ephemeral; Services give them stable names and basic L4 load balancing.</li>
+      <li>kube-proxy programs the data path; CoreDNS resolves the names.</li>
+      <li>The VPC CNI's per-instance IP capacity is real and finite; prefix delegation is the modern
+        relief.</li>
+      <li>NetworkPolicy is the L3/L4 firewall; L7 policy is the mesh's job.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, pick a Service and inspect its EndpointSlice:
+        <code>kubectl get endpointslices -n payments -l kubernetes.io/service-name=payments -o yaml</code>.
+        You should see the current pod IPs and their ready states. Then
+        <code>kubectl delete pod &lt;one of them&gt;</code> and re-run; the slice updates within a
+        second or two. That is the watch loop maintaining the routing table. Also peek at
+        <code>/etc/resolv.conf</code> from any pod: <code>kubectl exec -it &lt;pod&gt; -- cat /etc/resolv.conf</code>.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-04-workloads.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Pods, Deployments, and the Workload Zoo</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-06-scheduling.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Scheduling &amp; the Resource Model</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

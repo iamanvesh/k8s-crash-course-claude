@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.15 — Day-Two Operations</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="15">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 15 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 15</span><span class="dot"></span><span>Part Five · Delivery &amp; Operation</span></p>
+    <h1 class="chapter-title">Day-two ops.<br>Upgrades, drains, and the <em>graceful shutdown</em>.</h1>
+    <p class="chapter-deck">Day 1 is getting the cluster up. Day 2 is keeping it running for years while upgrading every part of it.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      Cluster operations are the least glamorous and most consequential part of Kubernetes. EKS
+      hides some of the work but not all of it &mdash; the control plane is managed, the worker
+      nodes are not, the add-ons live in between, and the cadence of Kubernetes releases makes
+      ignoring upgrades an active choice. This chapter is what to expect when those upgrades come.
+    </p>
+
+    <h2>The release cadence and what it means</h2>
+
+    <p>
+      Kubernetes ships a minor version (1.30, 1.31, 1.32, &hellip;) approximately every four
+      months. EKS supports each version for about 14 months from release. AWS aggressively
+      deprecates older versions and eventually force-upgrades clusters left behind. The practical
+      reality: <em>you will run a minor upgrade once or twice a year, forever</em>.
+    </p>
+
+    <p>
+      Each minor version has its own list of API deprecations and removed features. Beta APIs
+      become stable; old beta APIs disappear; field semantics shift. A 1.32 cluster will reject
+      manifests a 1.28 cluster accepted. The upgrade cost is mostly in this drift, not in the
+      version bump itself.
+    </p>
+
+    <h2>The EKS upgrade model, in pieces</h2>
+
+    <p>
+      An EKS cluster upgrade is not one operation; it is four:
+    </p>
+
+    <ol>
+      <li><strong>Control plane upgrade.</strong> AWS does this on your behalf when you click the
+        button (or your Terraform applies). Takes 30&ndash;90 minutes; no application impact for
+        a healthy cluster &mdash; the API server is multi-replica, etcd persists, the upgrade is
+        rolling on AWS's side.</li>
+      <li><strong>Add-ons upgrade.</strong> EKS-managed add-ons (the VPC CNI, kube-proxy, CoreDNS,
+        EBS CSI driver, possibly the AWS LB Controller) each have a compatibility matrix against
+        the cluster version. After bumping the control plane, you bump these to versions known to
+        work with the new minor.</li>
+      <li><strong>Node group upgrade.</strong> Worker nodes have to be replaced with new AMIs
+        running the new kubelet. There are two models &mdash; managed node groups (ASG-based, EKS
+        cycles them for you) and Karpenter-managed (Karpenter handles via NodePool's
+        <code>expireAfter</code> or via the cluster admin draining nodes).</li>
+      <li><strong>Cluster add-ons upgrade.</strong> Everything outside the EKS add-ons list:
+        Karpenter itself, KEDA, the mesh control plane, ESO, Argo, cert-manager, the metrics
+        stack. Each has its own Helm chart, its own upgrade docs, its own compatibility table.</li>
+    </ol>
+
+    <p>
+      The skew rule worth remembering: kubelets can be at most <em>one minor</em> behind the
+      control plane, never ahead. Practically, this means you upgrade the control plane first,
+      then the nodes, never the other way round. AWS enforces this on managed node groups.
+    </p>
+
+    <h3>The version-skew window for application code</h3>
+
+    <p>
+      kubectl follows the same rule: it works correctly against an API server within one minor
+      version. If half your engineers are on kubectl 1.28 and the cluster is on 1.32, weird things
+      happen at the edges &mdash; specifically, fields added in newer versions are silently
+      dropped by older kubectl on edits, and you can end up overwriting fields you didn't intend
+      to. Standardise on the kubectl version that matches your clusters and update it together.
+    </p>
+
+    <h2>cordon, drain, evict</h2>
+
+    <p>
+      Three verbs that are easy to confuse, and the difference matters during upgrades.
+    </p>
+
+    <ul>
+      <li><strong>cordon</strong> &mdash; mark a node unschedulable. Existing pods stay; the
+        scheduler will not place new ones on it. <code>kubectl cordon &lt;node&gt;</code>.</li>
+      <li><strong>drain</strong> &mdash; cordon, then ask each pod on the node to leave. The
+        eviction API is used; the API server respects PDBs and will refuse evictions that breach
+        them. <code>kubectl drain &lt;node&gt; --ignore-daemonsets --delete-emptydir-data</code>.</li>
+      <li><strong>evict</strong> &mdash; the API call that drain makes per-pod. Each eviction
+        is a request that the API server validates against PDBs and then forwards to the kubelet
+        as a graceful pod termination.</li>
+    </ul>
+
+    <p>
+      The sequence: cordon stops the bleeding; drain triggers the graceful exit; eviction is the
+      atomic step. If a drain hangs, almost always a PDB is refusing to let the last pod go, or a
+      DaemonSet pod is being asked to leave (it shouldn't be &mdash; use
+      <code>--ignore-daemonsets</code>).
+    </p>
+
+    <h2>The graceful shutdown sequence, in detail</h2>
+
+    <p>
+      When a pod is told to leave, this is what happens, in order:
+    </p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 720 200" xmlns="http://www.w3.org/2000/svg">
+        <line x1="20" y1="60" x2="700" y2="60" stroke="var(--rule)"/>
+
+        <!-- t0 -->
+        <circle cx="40" cy="60" r="4" fill="var(--terra)"/>
+        <text class="lbl" x="40" y="40" text-anchor="middle">t0</text>
+        <text class="lbl" x="40" y="80" text-anchor="middle">eviction</text>
+        <text class="lbl" x="40" y="94" text-anchor="middle" style="fill:var(--ink-faint)">accepted</text>
+
+        <!-- t0+ -->
+        <circle cx="180" cy="60" r="4" fill="var(--ink-soft)"/>
+        <text class="lbl" x="180" y="40" text-anchor="middle">+0ms</text>
+        <text class="lbl" x="180" y="80" text-anchor="middle">readiness</text>
+        <text class="lbl" x="180" y="94" text-anchor="middle" style="fill:var(--ink-faint)">flipped false</text>
+        <text class="lbl" x="180" y="110" text-anchor="middle" style="fill:var(--ink-faint)">(pod removed from</text>
+        <text class="lbl" x="180" y="124" text-anchor="middle" style="fill:var(--ink-faint)">EndpointSlice)</text>
+
+        <!-- preStop -->
+        <circle cx="320" cy="60" r="4" fill="var(--ink-soft)"/>
+        <text class="lbl" x="320" y="40" text-anchor="middle">+0ms</text>
+        <text class="lbl" x="320" y="80" text-anchor="middle">PreStop hook</text>
+        <text class="lbl" x="320" y="94" text-anchor="middle" style="fill:var(--ink-faint)">runs (if defined)</text>
+
+        <!-- sigterm -->
+        <circle cx="460" cy="60" r="4" fill="var(--terra)"/>
+        <text class="lbl" x="460" y="40" text-anchor="middle">after preStop</text>
+        <text class="lbl" x="460" y="80" text-anchor="middle">SIGTERM</text>
+        <text class="lbl" x="460" y="94" text-anchor="middle" style="fill:var(--ink-faint)">sent to PID 1</text>
+
+        <!-- sigkill -->
+        <circle cx="640" cy="60" r="4" fill="var(--critical)"/>
+        <text class="lbl" x="640" y="40" text-anchor="middle">+30s default</text>
+        <text class="lbl" x="640" y="80" text-anchor="middle">SIGKILL</text>
+        <text class="lbl" x="640" y="94" text-anchor="middle" style="fill:var(--critical)">forced exit</text>
+
+        <text class="lbl" x="350" y="180" text-anchor="middle" style="font-style:italic">window between SIGTERM and SIGKILL = terminationGracePeriodSeconds</text>
+      </svg>
+      <figcaption><span class="label">Fig. 15.1</span><span>The graceful shutdown timeline. Every step is configurable; the defaults are usually wrong for long-running connections.</span></figcaption>
+    </figure>
+
+    <ol>
+      <li>The API server marks the pod for deletion. The endpoints controller removes the pod
+        from any EndpointSlice that references it. Concurrent: kube-proxy on every node updates
+        its iptables to stop sending new traffic to this pod.</li>
+      <li>The kubelet runs the pod's <code>preStop</code> hook, if defined. This is your chance
+        to do graceful shutdown work before the process is signalled &mdash; deregister from
+        service discovery, finish in-flight requests, sync a buffer.</li>
+      <li>The kubelet sends <code>SIGTERM</code> to PID 1 in each container.</li>
+      <li>The kubelet waits up to <code>terminationGracePeriodSeconds</code> (default 30) for the
+        process to exit.</li>
+      <li>If the process hasn't exited, <code>SIGKILL</code>.</li>
+    </ol>
+
+    <h3>The race between EndpointSlice and SIGTERM</h3>
+
+    <p>
+      The subtle problem: steps 1 and 2 happen <em>concurrently</em>. The kubelet starts the
+      preStop hook before the EndpointSlice update has propagated to every kube-proxy in the
+      cluster. For a few hundred milliseconds, the pod is still receiving traffic but is also
+      receiving SIGTERM (or about to). If your app exits immediately on SIGTERM, those last
+      requests fail.
+    </p>
+
+    <p>
+      The standard fix is a preStop hook that <em>sleeps</em> for long enough for the deregistration
+      to propagate, then exits. The application's SIGTERM handler then runs normally.
+    </p>
+
+    <pre class="code"><span class="filename">a sane shutdown shape for a Spring Boot pod</span><span class="k">terminationGracePeriodSeconds</span>: 60
+<span class="k">containers</span>:
+  - <span class="k">name</span>: app
+    <span class="k">image</span>: <span class="s">.../payments:1.4.2</span>
+    <span class="k">lifecycle</span>:
+      <span class="k">preStop</span>:
+        <span class="k">exec</span>:
+          <span class="k">command</span>: [ "/bin/sh", "-c", "sleep 15" ]   <span class="c"># let EndpointSlice propagate</span></pre>
+
+    <p>
+      Then in the application: handle SIGTERM by calling
+      <code>server.shutdown()</code> (Spring Boot's <code>SmartLifecycle</code> /
+      <code>graceful</code> shutdown property), which stops accepting new requests and waits for
+      in-flight ones to complete up to a timeout shorter than the remaining grace period.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; JVM startup + 30-second grace = surprise SIGKILL</p>
+      <p>
+        A Spring Boot pod with a 90-second startup time and the default 30-second
+        <code>terminationGracePeriodSeconds</code> may be SIGKILLed before it even finishes its
+        graceful shutdown if drains overlap with new pods coming up. Either size the grace period
+        for the worst-case shutdown (60&ndash;90s for a Spring Boot pod is realistic) or accept
+        that you'll lose some in-flight requests on every roll.
+      </p>
+    </aside>
+
+    <h2>How upgrades roll through your applications</h2>
+
+    <p>
+      Putting it together for a typical node-group upgrade on a Karpenter cluster:
+    </p>
+
+    <ol>
+      <li>The new EKS-recommended AMI for the cluster version becomes available.</li>
+      <li>The platform team bumps Karpenter's NodePool <code>expireAfter</code> trigger, or
+        actively drains old nodes.</li>
+      <li>For each old node: Karpenter cordons it; chooses a replacement instance; provisions a
+        new node; waits for it to be Ready; drains the old node.</li>
+      <li>The drain triggers eviction of every pod. The eviction API checks each pod's PDB. PDB
+        permits eviction; pod begins graceful shutdown (above); replacement pod is scheduled on
+        the new node by the ReplicaSet controller; the cluster never drops below the configured
+        availability.</li>
+      <li>Karpenter terminates the old EC2 instance. Cluster's average kubelet version inches
+        forward.</li>
+      <li>Repeat for every old node, gated by the disruption budget.</li>
+    </ol>
+
+    <p>
+      For a healthy fleet with sensible PDBs, this is invisible. For a fleet without PDBs, it can
+      take all your replicas down at once on a single node loss.
+    </p>
+
+    <h2>PodDisruptionBudgets and cluster upgrades</h2>
+
+    <p>
+      The PDB you wrote in chapter 4 is one of the more important things during an upgrade. The
+      cluster <em>respects</em> it: an eviction that would breach it is refused, drain blocks,
+      Karpenter consolidation pauses. Two failure modes from chapter 4 are worth re-emphasising:
+    </p>
+
+    <ul>
+      <li><strong>PDB too tight.</strong> <code>minAvailable</code> equals replicas; nothing can
+        ever be evicted; upgrades stall.</li>
+      <li><strong>PDB too lax (or missing).</strong> The drain proceeds without protection;
+        availability drops; latency spikes during the upgrade window.</li>
+    </ul>
+
+    <p>
+      For any service that matters, the answer is: PDB with <code>maxUnavailable: 1</code> or
+      <code>minAvailable: N-1</code>, sized to the Deployment's replicas. The replica count must
+      be at least 2 for the PDB to make sense (otherwise it's vacuous or deadlocked).
+    </p>
+
+    <h2>Spot interruptions and Karpenter</h2>
+
+    <p>
+      If your NodePool allows spot, individual nodes are interrupted by AWS with two minutes'
+      notice. Karpenter listens for the EC2 spot-interruption notice and reacts: it cordons the
+      doomed node, starts provisioning a replacement, and begins draining. The two-minute window
+      is usually enough for graceful shutdown of an HTTP service; less reliably enough for a
+      long-running batch job.
+    </p>
+
+    <p>
+      The mitigation for spot in production: keep your <code>terminationGracePeriodSeconds</code>
+      well under 120 (probably 60), so the kubelet has time to SIGKILL stragglers before the
+      instance vanishes. Karpenter does its best, but the instance going away is non-negotiable.
+    </p>
+
+    <h2>What to monitor during an upgrade</h2>
+
+    <p>
+      The boring but important checklist:
+    </p>
+
+    <ul>
+      <li>API server latency (P99 should be sub-second on a healthy cluster).</li>
+      <li>etcd request duration (when the control plane upgrades, etcd performance is the
+        scariest signal).</li>
+      <li>Node Ready ratio (any nodes stuck NotReady?).</li>
+      <li>Pod readiness ratio per Deployment (any deployments stuck below their target?).</li>
+      <li>Application latency and error rate (the actual production signal &mdash; if everything
+        else looks fine but P99 doubled, something is wrong even if the dashboard doesn't show it).</li>
+    </ul>
+
+    <p>
+      The same metrics matter outside upgrades, but during them the pace of change is high enough
+      that you want a focused dashboard.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Cluster upgrades are a platform-team operation, usually done out-of-hours, often in waves
+        across non-prod first. Application teams own their PDBs, their preStop hooks, their
+        graceful shutdown logic, their replica counts. The most useful thing you can do as an
+        application engineer is make your service genuinely safe to evict at any time. The platform
+        team's drain is then unremarkable; if your service isn't, every upgrade is a project. Add
+        PDBs, set sensible grace periods, test graceful shutdown locally with
+        <code>docker kill --signal SIGTERM</code> and see how the JVM behaves.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 16</h2>
+
+    <ol>
+      <li>EKS upgrades are four operations: control plane, EKS add-ons, node groups, cluster
+        add-ons. Each has its own cadence and compatibility.</li>
+      <li>cordon, drain, evict. Drain is the one that respects PDBs.</li>
+      <li>Graceful shutdown has a known race between EndpointSlice update and SIGTERM. preStop
+        sleep is the standard mitigation.</li>
+      <li>PDB is what bridges your availability goal to the cluster's right to disrupt.</li>
+      <li>Spot interruptions are real but Karpenter cushions them with a two-minute lead. Tune
+        grace periods accordingly.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, pick a deployment with replicas &ge; 2. Watch its pod readiness:
+        <code>kubectl get pods -n &lt;ns&gt; -l app=&lt;name&gt; -w</code>. In another terminal,
+        find one of its nodes and drain it:
+        <code>kubectl drain &lt;node&gt; --ignore-daemonsets --delete-emptydir-data</code>. You'll
+        see one pod go Terminating, a new one appear on a different node, the original disappear
+        once it's Ready. The whole sequence respects your PDB and your graceful shutdown shape.
+        Uncordon afterwards: <code>kubectl uncordon &lt;node&gt;</code>.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-14-observability.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Observability</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-16-operators.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">CRDs &amp; the Operator Pattern</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

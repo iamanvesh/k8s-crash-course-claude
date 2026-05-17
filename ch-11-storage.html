@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.11 — Persistent State, CSI &amp; EBS</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="11">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 11 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 11</span><span class="dot"></span><span>Part Four · Edges &amp; Identity</span></p>
+    <h1 class="chapter-title">Persistent state.<br>CSI and the <em>shape</em> of EBS.</h1>
+    <p class="chapter-deck">An EBS volume lives in one AZ. Everything painful about persistent state in Kubernetes flows from that single sentence.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      Stateless services are the easy case. Stateful workloads, when you run them in the cluster, force
+      you to confront a constraint AWS imposes from the outside: block storage is per-AZ. The pod
+      with the data has to live where the volume lives. The chapter explains how Kubernetes
+      represents this, how CSI plugs cloud storage in, and the implications for StatefulSets and
+      cluster-upgrade planning.
+    </p>
+
+    <h2>The four objects you need to know</h2>
+
+    <ul>
+      <li><strong>PersistentVolume (PV).</strong> A cluster-scope object representing an actual chunk
+        of storage somewhere. For EBS-backed PVs, this maps to one EBS volume in one AZ.</li>
+      <li><strong>PersistentVolumeClaim (PVC).</strong> A namespaced request for storage: &ldquo;I
+        want X GB, this access mode, this StorageClass.&rdquo; The control plane binds the PVC to a
+        suitable PV (or creates one dynamically).</li>
+      <li><strong>StorageClass.</strong> A template that defines how a dynamically-created PV gets
+        provisioned: which CSI driver, what parameters (volume type, encryption, IOPS), and the
+        binding mode.</li>
+      <li><strong>CSI driver.</strong> The plugin that actually creates, attaches, mounts, and
+        deletes storage on the underlying cloud. For Red Pin, the EBS CSI driver.</li>
+    </ul>
+
+    <p>
+      You write the PVC; everything else happens via the controllers, much like Deployment &rarr;
+      ReplicaSet &rarr; Pod.
+    </p>
+
+    <h2>Dynamic provisioning, end to end</h2>
+
+    <p>
+      The typical flow when you create a PVC in EKS:
+    </p>
+
+    <ol>
+      <li>You apply a PVC with <code>storageClassName: gp3</code> requesting 20 GB.</li>
+      <li>The PVC sits Pending. The <em>external-provisioner</em> sidecar in the EBS CSI controller
+        watches it.</li>
+      <li>The provisioner calls the AWS EC2 API to create an EBS volume. The volume's AZ is chosen
+        by the StorageClass's binding mode &mdash; we'll come back to that.</li>
+      <li>A PV object is created representing that EBS volume, with the volume ID embedded.</li>
+      <li>The PVC binds to the PV; PVC status moves to Bound.</li>
+      <li>When a pod that uses the PVC is scheduled, the kubelet asks the CSI <em>node plugin</em>
+        (a DaemonSet pod on the node) to <em>attach</em> the EBS volume to the EC2 instance, then
+        <em>mount</em> it into the pod's filesystem.</li>
+      <li>Container starts with the volume available at the requested mountPath.</li>
+    </ol>
+
+    <p>
+      The same flow works in reverse on delete &mdash; depending on the PV's
+      <code>persistentVolumeReclaimPolicy</code> (<code>Retain</code> or <code>Delete</code>), the
+      EBS volume is either preserved or actually deleted by the controller.
+    </p>
+
+    <h2>The zone problem</h2>
+
+    <p>
+      EBS volumes are zone-bound. <code>vol-0a1b2c</code> in eu-west-2a cannot be attached to an
+      instance in eu-west-2b. If you create a PV with the volume in 2a, the pod using it must run on
+      a node in 2a forever. If 2a has a regional event and your node dies, the replacement node has
+      to come up in 2a or the pod cannot start.
+    </p>
+
+    <p>
+      Kubernetes models this with <em>topology</em> labels on the PV
+      (<code>topology.kubernetes.io/zone=eu-west-2a</code>) and the scheduler honours them: a pod
+      bound to a PV can only schedule on a node in the matching zone.
+    </p>
+
+    <h3>WaitForFirstConsumer &mdash; the binding mode that matters</h3>
+
+    <p>
+      The StorageClass has a <code>volumeBindingMode</code> field with two values:
+    </p>
+
+    <ul>
+      <li><strong><code>Immediate</code></strong>: the moment the PVC is created, a volume is
+        provisioned in some AZ (typically determined by where the CSI provisioner pod happens to
+        be). The pod that later uses this PVC is then pinned to that AZ.</li>
+      <li><strong><code>WaitForFirstConsumer</code></strong>: provisioning is delayed until a pod
+        actually claims the PVC. The scheduler picks the pod's node first, considering other
+        constraints (affinity, spread, topology), and <em>then</em> tells the CSI driver to
+        provision a volume in <em>that</em> node's AZ.</li>
+    </ul>
+
+    <p>
+      The second mode is almost always what you want, and is the default on modern EKS StorageClasses.
+      With Immediate, you can find yourself with PVCs bound to AZ-a and a topology spread that wants
+      the pod in AZ-c, and the pod sits Pending forever. With WaitForFirstConsumer, the volume
+      follows the pod's placement.
+    </p>
+
+    <pre class="code"><span class="filename">a sane StorageClass for general use</span><span class="k">apiVersion</span>: storage.k8s.io/v1
+<span class="k">kind</span>: StorageClass
+<span class="k">metadata</span>:
+  <span class="k">name</span>: gp3
+  <span class="k">annotations</span>:
+    <span class="k">storageclass.kubernetes.io/is-default-class</span>: <span class="s">"true"</span>
+<span class="k">provisioner</span>: ebs.csi.aws.com
+<span class="k">volumeBindingMode</span>: WaitForFirstConsumer
+<span class="k">allowVolumeExpansion</span>: <span class="s">true</span>
+<span class="k">reclaimPolicy</span>: Delete
+<span class="k">parameters</span>:
+  <span class="k">type</span>: gp3
+  <span class="k">encrypted</span>: <span class="s">"true"</span>
+  <span class="k">iops</span>: <span class="s">"3000"</span>
+  <span class="k">throughput</span>: <span class="s">"125"</span></pre>
+
+    <h2>StatefulSets and volumeClaimTemplates</h2>
+
+    <p>
+      A StatefulSet with N replicas needs N volumes &mdash; one per pod, each surviving pod restarts
+      with the right ordinal. The mechanism is <code>volumeClaimTemplates</code>: a template the
+      StatefulSet controller stamps into a PVC per pod.
+    </p>
+
+    <pre class="code"><span class="filename">a StatefulSet with per-pod EBS volumes</span><span class="k">apiVersion</span>: apps/v1
+<span class="k">kind</span>: StatefulSet
+<span class="k">metadata</span>:
+  <span class="k">name</span>: redis
+<span class="k">spec</span>:
+  <span class="k">serviceName</span>: redis              <span class="c"># the headless Service</span>
+  <span class="k">replicas</span>: 3
+  <span class="k">selector</span>: { <span class="k">matchLabels</span>: { <span class="k">app</span>: redis } }
+  <span class="k">template</span>:
+    <span class="k">metadata</span>: { <span class="k">labels</span>: { <span class="k">app</span>: redis } }
+    <span class="k">spec</span>:
+      <span class="k">containers</span>:
+        - <span class="k">name</span>: redis
+          <span class="k">image</span>: redis:7
+          <span class="k">volumeMounts</span>:
+            - { <span class="k">name</span>: data, <span class="k">mountPath</span>: /data }
+  <span class="k">volumeClaimTemplates</span>:
+    - <span class="k">metadata</span>: { <span class="k">name</span>: data }
+      <span class="k">spec</span>:
+        <span class="k">accessModes</span>: [ ReadWriteOnce ]
+        <span class="k">storageClassName</span>: gp3
+        <span class="k">resources</span>: { <span class="k">requests</span>: { <span class="k">storage</span>: 20Gi } }</pre>
+
+    <p>
+      For replicas=3, you get three PVCs (<code>data-redis-0</code>, <code>data-redis-1</code>,
+      <code>data-redis-2</code>), each with its own PV and EBS volume. Pods come up in order
+      (<code>redis-0</code> first, then 1, then 2). If <code>redis-1</code> dies and is rescheduled,
+      its PVC follows it: the same EBS volume gets reattached to wherever <code>redis-1</code> ends
+      up. The pod's hostname and DNS record remain <code>redis-1.redis.namespace.svc</code>.
+    </p>
+
+    <p>
+      The catch already noted: each pod's PV is zone-pinned. A three-replica StatefulSet
+      <em>can</em> spread across three AZs (using topology spread constraints), at the cost that
+      losing 2a means <code>redis-0</code>'s volume is unreachable until the AZ recovers. If you
+      placed all three in 2a for cost reasons, an AZ event takes you to zero replicas.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; StatefulSet upgrade interaction with PDBs</p>
+      <p>
+        StatefulSets do rolling updates from highest ordinal down. With a PDB of
+        <code>minAvailable: 2</code> on a three-replica set, killing <code>redis-2</code> is
+        allowed; killing <code>redis-1</code> while 2 is still coming up is not. The upgrade
+        proceeds, slowly, one pod at a time. This is correct; it is also why StatefulSet upgrades
+        feel slow and why people are tempted to lower the PDB and regret it.
+      </p>
+    </aside>
+
+    <h2>Access modes &mdash; the misleading menu</h2>
+
+    <p>
+      PVCs declare an access mode, and the CSI driver must support what you ask for. The values:
+    </p>
+
+    <ul>
+      <li><code>ReadWriteOnce</code> (RWO) &mdash; one node may mount this volume read-write.</li>
+      <li><code>ReadOnlyMany</code> (ROX) &mdash; many nodes, read-only.</li>
+      <li><code>ReadWriteMany</code> (RWX) &mdash; many nodes, read-write.</li>
+      <li><code>ReadWriteOncePod</code> (RWOP, newer) &mdash; one pod, period.</li>
+    </ul>
+
+    <p>
+      EBS supports RWO only (with a recent EBS multi-attach feature exception that you generally do
+      not want). For RWX, you need a filesystem &mdash; EFS via the EFS CSI driver, or FSx. RWX is
+      a different beast (NFS semantics, performance characteristics, billing model) and is the
+      right answer only when multiple pods genuinely must share a writable mount &mdash; rare for
+      application code, common for media-processing pipelines or shared upload buffers.
+    </p>
+
+    <h2>Snapshots and expansion</h2>
+
+    <p>
+      Two other CSI-backed CRDs worth knowing:
+    </p>
+
+    <ul>
+      <li><strong><code>VolumeSnapshot</code></strong>: ask the CSI driver to take a snapshot of a
+        PVC. For EBS, this is an EBS snapshot to S3. Useful for backups and for restoring into a
+        new PVC.</li>
+      <li><strong>Volume expansion</strong>: if the StorageClass has <code>allowVolumeExpansion:
+        true</code>, editing the PVC's <code>resources.requests.storage</code> upwards triggers an
+        EBS volume resize and a filesystem resize while the volume is attached. Shrinking is not
+        supported.</li>
+    </ul>
+
+    <h2>The honest answer: most state lives outside</h2>
+
+    <p>
+      You will not write many StatefulSets at Red Pin. Aurora Postgres is out-of-cluster. MSK
+      (managed Kafka) is out-of-cluster. ElastiCache for Redis is out-of-cluster. The fintech pattern
+      is: stateful systems are AWS-managed services with their own HA, backup, and upgrade story,
+      and the cluster is stateless application code. The cases where in-cluster state shows up:
+    </p>
+
+    <ul>
+      <li>A small Redis used as ephemeral cache (could be a Deployment with no persistence; the
+        cache is allowed to be cold on restart).</li>
+      <li>The Prometheus server, which writes its TSDB to a PVC. This is one of the most common
+        StatefulSets in any cluster.</li>
+      <li>Vault, if you run it in-cluster.</li>
+      <li>A small EBS-backed staging area for batch jobs (Job + PVC).</li>
+    </ul>
+
+    <p>
+      The mental model: in-cluster state is exception, not norm. When you encounter one, read the
+      operator's docs carefully &mdash; the StatefulSet of, say, the kube-prometheus stack has a
+      lot of operational subtlety bundled in.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        The EBS CSI driver is installed cluster-wide and runs two halves: the controller (a
+        Deployment in <code>kube-system</code> with IRSA permissions to call EBS APIs) and the node
+        plugin (a DaemonSet on every worker, with privileged access to mount filesystems). Removing
+        either &mdash; even temporarily &mdash; means PVCs in that cluster cannot bind, attach, or
+        detach. The driver's upgrade is gated by the platform team and matters; the EBS CSI driver
+        is one of the EKS add-ons AWS publishes a compatibility matrix for, and you stay close to
+        AWS's recommended version.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 12</h2>
+
+    <ol>
+      <li>PVC is the application's request; PV is the implementation; StorageClass is the recipe;
+        CSI is the plumbing.</li>
+      <li>EBS is per-AZ. Pods using EBS are zone-pinned to their volume's AZ. Use
+        WaitForFirstConsumer.</li>
+      <li>StatefulSets give per-pod identity and per-pod volume claims; their upgrades interact
+        with PDBs in non-trivial ways.</li>
+      <li>RWX needs a different storage backend (EFS, FSx). EBS is RWO.</li>
+      <li>The simplest model for a fintech is: stateless cluster, stateful systems live in
+        managed services. StatefulSets are the exception.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, look at the StorageClasses you have:
+        <code>kubectl get storageclasses</code>. There is usually one default; read its parameters
+        and binding mode. Then find a StatefulSet &mdash; Prometheus or otherwise &mdash; and trace
+        the ownership: pod &rarr; PVC &rarr; PV &rarr; (in the PV spec) the EBS volume ID and AZ.
+        Cross-reference the EBS volume ID in the AWS console (read-only) and you'll see the same
+        volume from the AWS side. The two views are the same object.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-10-kong-mesh.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">Service Mesh &mdash; Kong Mesh</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-12-irsa-secrets.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Identity &amp; Secrets &mdash; IRSA, External Secrets</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>

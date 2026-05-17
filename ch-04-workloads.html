@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ch.04 — Pods, Deployments, and the Workload Zoo</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/course.js" defer></script>
+</head>
+<body data-chapter="04">
+
+<header class="topbar">
+  <div class="topbar__brand"><a href="index.html"><span class="dot"></span>K8s · Operations Manual</a></div>
+  <div class="topbar__center">Chapter 04 of 16</div>
+  <div class="topbar__right">
+    <a href="index.html">Contents</a>
+    <button class="theme-toggle" type="button">☾ dark</button>
+  </div>
+</header>
+
+<div class="shell">
+
+  <aside class="ladder">
+    <h4>Chapters</h4>
+    <ol>
+      <li><a data-ch="01" href="ch-01-containers.html">The Container</a></li>
+      <li><a data-ch="02" href="ch-02-why-k8s.html">Why Kubernetes</a></li>
+      <li><a data-ch="03" href="ch-03-control-plane.html">Control Plane</a></li>
+      <li><a data-ch="04" href="ch-04-workloads.html">Workloads</a></li>
+      <li><a data-ch="05" href="ch-05-networking.html">Networking</a></li>
+      <li><a data-ch="06" href="ch-06-scheduling.html">Scheduling</a></li>
+      <li><a data-ch="07" href="ch-07-karpenter.html">Karpenter</a></li>
+      <li><a data-ch="08" href="ch-08-keda.html">KEDA</a></li>
+      <li><a data-ch="09" href="ch-09-ingress-kong.html">Ingress &amp; Kong</a></li>
+      <li><a data-ch="10" href="ch-10-kong-mesh.html">Kong Mesh</a></li>
+      <li><a data-ch="11" href="ch-11-storage.html">Storage</a></li>
+      <li><a data-ch="12" href="ch-12-irsa-secrets.html">IRSA &amp; Secrets</a></li>
+      <li><a data-ch="13" href="ch-13-helm-argocd.html">Helm &amp; ArgoCD</a></li>
+      <li><a data-ch="14" href="ch-14-observability.html">Observability</a></li>
+      <li><a data-ch="15" href="ch-15-day-2.html">Day-2 Ops</a></li>
+      <li><a data-ch="16" href="ch-16-operators.html">Operators</a></li>
+    </ol>
+  </aside>
+
+  <article class="content">
+
+    <p class="chapter-meta"><span class="num">Chapter 04</span><span class="dot"></span><span>Part Two · Workloads &amp; Substrate</span></p>
+    <h1 class="chapter-title">Pods, Deployments,<br>and the <em>workload zoo</em>.</h1>
+    <p class="chapter-deck">A small alphabet of primitives, each solving one job. Most of the time you use two. The others exist because the two are insufficient for the work they don&rsquo;t do.</p>
+    <hr class="chapter-rule">
+
+    <p class="lead">
+      Kubernetes resists the temptation of a single workload type. There is no &ldquo;Service&rdquo; object that
+      means &ldquo;run my code somewhere.&rdquo; Instead there is a small collection of controllers, each tailored
+      to a class of workload that has a slightly different relationship with identity, ordering, or
+      time. The chapter introduces them and tells you which one to pick.
+    </p>
+
+    <h2>The Pod &mdash; the indivisible unit</h2>
+
+    <p>
+      The Pod is the smallest deployable unit. It is one or more containers that share a network
+      namespace and an IPC namespace, are co-scheduled on the same node, and live and die together. A
+      pod has one IP address; the containers inside share it and address each other on
+      <code>localhost</code>.
+    </p>
+
+    <p>
+      The question backend engineers always ask: <em>why isn't the container the unit?</em> Because
+      there are several useful patterns where two processes are tightly coupled and must run on the
+      same machine, with the same lifecycle, with no network in between. A logging agent next to your
+      app reading its log file from a shared volume. A service mesh data plane next to your app
+      intercepting its traffic on <code>localhost</code>. A short-lived helper that prepares state
+      before the app starts. The Pod is the abstraction that admits these patterns without making them
+      a special case.
+    </p>
+
+    <p>
+      Importantly, you almost never write Pod manifests by hand for application code. You write
+      <em>Deployments</em> (or one of the other higher-level controllers), and the controller creates
+      Pods on your behalf. A loose Pod is a pod with no parent &mdash; if it dies, nobody recreates it.
+      This is occasionally useful for debugging and otherwise something you do by accident.
+    </p>
+
+    <pre class="code"><span class="filename">a minimal Pod &mdash; for reference, not production</span><span class="k">apiVersion</span>: v1
+<span class="k">kind</span>: Pod
+<span class="k">metadata</span>:
+  <span class="k">name</span>: <span class="n">payments</span>
+  <span class="k">namespace</span>: payments
+<span class="k">spec</span>:
+  <span class="k">containers</span>:
+    - <span class="k">name</span>: app
+      <span class="k">image</span>: <span class="s">123456789.dkr.ecr.eu-west-2.amazonaws.com/payments:1.4.2</span>
+      <span class="k">ports</span>:
+        - <span class="k">containerPort</span>: 8080
+      <span class="k">resources</span>:
+        <span class="k">requests</span>: { <span class="k">cpu</span>: 250m, <span class="k">memory</span>: 512Mi }
+        <span class="k">limits</span>:   { <span class="k">cpu</span>: 1,    <span class="k">memory</span>: 1Gi }
+      <span class="k">readinessProbe</span>:
+        <span class="k">httpGet</span>: { <span class="k">path</span>: /actuator/health/readiness, <span class="k">port</span>: 8080 }
+        <span class="k">periodSeconds</span>: 5</pre>
+
+    <p>
+      That manifest, if you applied it, would run exactly one pod once. If it crashed, the kubelet would
+      restart the container in place (subject to <code>restartPolicy</code>). If the node died, the
+      pod would die with it and nothing would replace it. That is why we use a Deployment.
+    </p>
+
+    <h2>Deployment: the default for stateless services</h2>
+
+    <p>
+      A Deployment manages a ReplicaSet, which manages Pods. The Deployment controller does two
+      interesting things on top of replication:
+    </p>
+
+    <ul>
+      <li><strong>Rolling updates.</strong> When you change the pod spec (typically the image tag), the
+        controller creates a new ReplicaSet at the new spec and gradually scales it up while scaling
+        the old ReplicaSet down. Surge and unavailability constraints control the pace.</li>
+      <li><strong>Rollback.</strong> The old ReplicaSet sticks around at zero replicas. A revert is a
+        scale-up of the previous one.</li>
+    </ul>
+
+    <p>
+      For backend services that have no persistent identity &mdash; any pod is as good as any other
+      pod, scale is horizontal, the database lives elsewhere &mdash; this is the right answer. The
+      vast majority of Red Pin's Spring Boot services are Deployments.
+    </p>
+
+    <pre class="code"><span class="filename">a Deployment for a payments service</span><span class="k">apiVersion</span>: apps/v1
+<span class="k">kind</span>: Deployment
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments
+  <span class="k">namespace</span>: payments
+<span class="k">spec</span>:
+  <span class="k">replicas</span>: 3
+  <span class="k">strategy</span>:
+    <span class="k">type</span>: RollingUpdate
+    <span class="k">rollingUpdate</span>:
+      <span class="k">maxSurge</span>: 1            <span class="c"># can run 4 pods briefly</span>
+      <span class="k">maxUnavailable</span>: 0      <span class="c"># never drop below 3 ready</span>
+  <span class="k">selector</span>:
+    <span class="k">matchLabels</span>: { app: payments }
+  <span class="k">template</span>:                  <span class="c"># the Pod template; controller stamps it out</span>
+    <span class="k">metadata</span>:
+      <span class="k">labels</span>: { app: payments }
+    <span class="k">spec</span>:
+      <span class="k">serviceAccountName</span>: payments
+      <span class="k">containers</span>:
+        - <span class="k">name</span>: app
+          <span class="k">image</span>: <span class="s">.../payments:1.4.2</span>
+          <span class="k">ports</span>: [ { <span class="k">containerPort</span>: 8080 } ]
+          <span class="k">env</span>:
+            - { <span class="k">name</span>: SPRING_PROFILES_ACTIVE, <span class="k">value</span>: prod }
+          <span class="k">resources</span>:
+            <span class="k">requests</span>: { <span class="k">cpu</span>: 250m, <span class="k">memory</span>: 512Mi }
+            <span class="k">limits</span>:   { <span class="k">cpu</span>: 1,    <span class="k">memory</span>: 1Gi }</pre>
+
+    <p>
+      Two fields earn their keep. <code>maxUnavailable: 0</code> is the safest setting for a service
+      you do not want to lose capacity during a deploy &mdash; the new pod must become ready before the
+      old one is killed. <code>maxSurge: 1</code> caps how much extra you'll provision during the
+      transition (relevant if pods are large).
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; readiness probe vs liveness probe</p>
+      <p>
+        Readiness governs traffic routing (&ldquo;is this pod safe to send requests to?&rdquo;).
+        Liveness governs restart (&ldquo;is this pod past saving?&rdquo;). Putting a database
+        connectivity check in your liveness probe means the pod restarts itself when the database is
+        slow, which usually makes things worse. Liveness should detect <em>deadlock</em>, not
+        <em>dependency failure</em>. Readiness can be stricter and dependency-aware.
+      </p>
+    </aside>
+
+    <h2>StatefulSet: identity and ordering</h2>
+
+    <p>
+      A Deployment treats its pods as interchangeable: <code>payments-9c4d-x12</code> and
+      <code>payments-9c4d-bg7</code> are equivalent. A StatefulSet does the opposite. Its pods are
+      <em>ordinally named</em> (<code>kafka-0</code>, <code>kafka-1</code>, <code>kafka-2</code>),
+      get stable DNS records (<code>kafka-0.kafka.kafka.svc.cluster.local</code>), and each pod
+      gets its own PersistentVolume that follows that ordinal across restarts.
+    </p>
+
+    <p>
+      The use cases are databases and brokers &mdash; software that cares which instance it is and
+      whose disk is part of its identity. A pod named <code>postgres-0</code> wakes up, sees the volume
+      that was attached to <code>postgres-0</code> yesterday, and resumes. Replace it with
+      <code>postgres-0</code> on a different node &mdash; same identity, same disk. This is what makes
+      stateful workloads tractable in Kubernetes.
+    </p>
+
+    <p>
+      The honest framing: <em>you usually don't need to write a StatefulSet</em>. Most teams run
+      databases as managed services (RDS, Aurora, MSK). At Red Pin, Aurora Postgres lives outside the
+      cluster precisely so that the StatefulSet operational burden (backups, point-in-time recovery,
+      failover, version upgrades) is AWS's problem. StatefulSets show up when you adopt an in-cluster
+      operator (the Postgres operator, the Kafka operator) or run something like a small Redis or
+      etcd cluster &mdash; rare in application teams, common in platform teams.
+    </p>
+
+    <h2>DaemonSet: one pod per node</h2>
+
+    <p>
+      A DaemonSet runs one pod on every node, automatically. When a new node joins the cluster, the
+      DaemonSet controller schedules its pod on it. When the node leaves, the pod goes too.
+    </p>
+
+    <p>
+      Use cases are entirely node-scoped: log collection (Fluent Bit reading
+      <code>/var/log/containers</code> off the host), node-level metrics (node-exporter), CNI
+      components, the EBS CSI node plugin, and APM agents that need to attach to the kernel
+      (Dynatrace OneAgent). These are pods that <em>are the platform</em>. Application code rarely
+      belongs in a DaemonSet.
+    </p>
+
+    <h2>Job &amp; CronJob: things with an end</h2>
+
+    <p>
+      A Job runs a pod (or pods) to completion. Use it for database migrations, one-off data
+      reconciliations, batch ETL. The Job controller will retry failed pods up to
+      <code>backoffLimit</code> times; it considers itself done when
+      <code>spec.completions</code> succeed.
+    </p>
+
+    <p>
+      A CronJob is what it sounds like: a Job that the controller creates on a schedule. It is
+      cron-syntax (<code>"15 03 * * *"</code>), it runs in the cluster's timezone (UTC by default
+      until very recently &mdash; modern versions support an explicit <code>timeZone</code> field).
+      For Red Pin, CronJobs would be the natural home for end-of-day batch reports or scheduled
+      reconciliation against an upstream provider's API.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; CronJob &amp; missed runs</p>
+      <p>
+        If your cluster is unavailable when a CronJob fires, the controller can either skip the run or
+        try to backfill, depending on <code>startingDeadlineSeconds</code> and
+        <code>concurrencyPolicy</code>. Two reasonable defaults to set explicitly:
+        <code>concurrencyPolicy: Forbid</code> (do not overlap with the previous run) and
+        <code>startingDeadlineSeconds: 200</code> (don't try to catch up if the firing was missed by
+        much). Otherwise you can wake up to a stampede of overlapping runs after a cluster hiccup.
+      </p>
+    </aside>
+
+    <h2>Init containers &mdash; the pre-flight</h2>
+
+    <p>
+      A Pod can declare <em>init containers</em>: containers that run to completion <em>before</em>
+      the regular containers start, in order, sequentially. They share the pod's network and volumes.
+      A typical use case is waiting for a dependency to be reachable, applying a schema migration
+      against a database, or fetching a configuration blob from S3.
+    </p>
+
+    <p>
+      A common Red Pin-shaped pattern: a Spring Boot pod with an init container that runs Flyway
+      against Aurora before the app starts. The init container exits zero; the main container starts.
+      If the migration fails, the main container never starts and the Deployment's rollout stalls
+      visibly &mdash; which is the behaviour you want.
+    </p>
+
+    <h2>Sidecars &mdash; the &ldquo;adjacent&rdquo; container</h2>
+
+    <p>
+      A sidecar is a container that runs alongside the main container for the lifetime of the pod,
+      providing some auxiliary function. Two examples worth knowing:
+    </p>
+
+    <ul>
+      <li><strong>Service mesh data plane.</strong> Kong Mesh injects a Kuma sidecar (Envoy) into every
+        pod. The sidecar intercepts all inbound and outbound traffic on <code>localhost</code> and
+        does mTLS, retries, observability. Chapter 10.</li>
+      <li><strong>Cloud SQL Auth Proxy / RDS IAM proxy.</strong> A sidecar that holds the AWS credentials,
+        signs IAM auth requests, and exposes a plain <code>localhost:5432</code> to the app. The app
+        sees a vanilla Postgres connection; the sidecar handles auth rotation.</li>
+    </ul>
+
+    <p>
+      Sidecars used to be just &ldquo;additional containers&rdquo; in the pod spec, which had an awkward
+      shutdown story (when the main app exits, who tells the sidecar to drain?). Recent Kubernetes
+      versions introduced first-class sidecar containers (<code>restartPolicy: Always</code> on an
+      init container, somewhat counter-intuitively) which formalises the lifecycle and orders shutdown
+      so the main app exits first.
+    </p>
+
+    <h2>Pod Disruption Budgets &mdash; voluntary disruption insurance</h2>
+
+    <p>
+      A <code>PodDisruptionBudget</code> declares: &ldquo;at most <em>N</em> pods of this set may be
+      unavailable at once, or at least <em>M</em> must remain available.&rdquo; The cluster honours
+      this for <em>voluntary</em> disruptions: node drains, cluster upgrades, Karpenter consolidation.
+      It does not protect against involuntary disruptions like spot interruptions or kernel panics
+      &mdash; those happen regardless.
+    </p>
+
+    <pre class="code"><span class="filename">a PDB for the payments service</span><span class="k">apiVersion</span>: policy/v1
+<span class="k">kind</span>: PodDisruptionBudget
+<span class="k">metadata</span>:
+  <span class="k">name</span>: payments
+  <span class="k">namespace</span>: payments
+<span class="k">spec</span>:
+  <span class="k">minAvailable</span>: 2          <span class="c"># with replicas=3, at most 1 can be down</span>
+  <span class="k">selector</span>:
+    <span class="k">matchLabels</span>: { app: payments }</pre>
+
+    <p>
+      When a node is drained, the eviction API checks every PDB that selects the pod. If evicting the
+      pod would breach the budget, the eviction is rejected; the draining tool waits and retries.
+    </p>
+
+    <aside class="callout callout--pitfall">
+      <p class="callout__label">Pitfall &mdash; PDB deadlocks the upgrade</p>
+      <p>
+        If you write <code>minAvailable: 3</code> on a Deployment that has <code>replicas: 3</code>,
+        the budget says &ldquo;all three must be available, always.&rdquo; The cluster cannot evict
+        even one pod, so a drain &mdash; meaning a node upgrade, a Karpenter consolidation, anything
+        &mdash; sits forever. Either set <code>minAvailable</code> to <code>replicas - 1</code>, or
+        use a percentage (<code>maxUnavailable: 25%</code>). PDB is opinion, not invariant.
+      </p>
+    </aside>
+
+    <h2>HorizontalPodAutoscaler &mdash; quick mention</h2>
+
+    <p>
+      The HPA watches a metric (CPU, memory, or anything from the custom-metrics API) and adjusts a
+      Deployment's <code>replicas</code> to track a target. It is the boring case &mdash; useful when
+      CPU is a good proxy for load. For event-driven workloads (Kafka consumers, SQS pollers), CPU is
+      a poor proxy, which is why KEDA exists. Chapter 8.
+    </p>
+
+    <h2>A decision sketch</h2>
+
+    <p>
+      The question to ask yourself when picking a workload type:
+    </p>
+
+    <ul>
+      <li>Does the workload have any state that should survive a restart on a different node?
+        &rarr; <strong>StatefulSet</strong> with a PVC (and probably also question whether it should
+        be managed elsewhere).</li>
+      <li>Does it need to run on every node, including newly added ones, as part of the platform?
+        &rarr; <strong>DaemonSet</strong>.</li>
+      <li>Does it have an end? &rarr; <strong>Job</strong> (or <strong>CronJob</strong> for schedule).</li>
+      <li>Otherwise &mdash; horizontal, stateless, replaceable &mdash; <strong>Deployment</strong>.</li>
+    </ul>
+
+    <p>
+      The vast majority of application workloads at any company are Deployments. The other types are
+      there for the cases where Deployment is wrong, not because they are equally common.
+    </p>
+
+    <aside class="callout callout--redpin">
+      <p class="callout__label">At Red Pin</p>
+      <p>
+        Expect a normal namespace to look like: one Deployment per service, one Service per
+        Deployment, a PodDisruptionBudget, an HPA or KEDA ScaledObject, a ServiceAccount for IRSA,
+        zero StatefulSets. Maybe a CronJob for end-of-day reports. DaemonSets exist but you don't own
+        them &mdash; they belong to the platform team (Fluent Bit, EBS CSI node plugin, Karpenter's
+        node bootstrap, the Kuma data plane image cache, possibly Dynatrace OneAgent). The
+        platform/application distinction maps cleanly onto DaemonSet/Deployment.
+      </p>
+    </aside>
+
+    <h2>What to carry into Chapter 05</h2>
+
+    <ol>
+      <li>Pod is the unit; you mostly don't create one directly.</li>
+      <li>Deployment for stateless, StatefulSet for identity-bound, DaemonSet for node-scoped, Job/CronJob for finite work.</li>
+      <li>Init containers for pre-flight; sidecars for ongoing adjacent processes.</li>
+      <li>PodDisruptionBudgets protect rolling operations from making you unavailable, but only voluntary ones.</li>
+      <li>HPA is the easy case; KEDA is the realistic case for event-driven systems.</li>
+    </ol>
+
+    <aside class="callout callout--handson">
+      <p class="callout__label">Try this</p>
+      <p>
+        On non-prod, pick a service and walk the ownership tree:
+        <code>kubectl get deploy payments -o yaml</code> &rarr; note the selector. Then
+        <code>kubectl get rs -l app=payments</code> &mdash; you'll see one per revision. Then
+        <code>kubectl get pods -l app=payments</code>, and on one of them
+        <code>kubectl get pod &lt;name&gt; -o jsonpath='{.metadata.ownerReferences}'</code>. You will
+        see the chain that the controller framework wove together: Pod is owned by ReplicaSet, which
+        is owned by Deployment. <code>kubectl delete pod &lt;name&gt;</code> and watch the ReplicaSet
+        controller recreate it. This is the reconcile loop, observable.
+      </p>
+    </aside>
+
+    <nav class="chapter-foot">
+      <a href="ch-03-control-plane.html">
+        <div class="chapter-foot__dir">&larr; Previous</div>
+        <div class="chapter-foot__title">The Control Plane &amp; the Reconcile Loop</div>
+      </a>
+      <a class="chapter-foot__next" href="ch-05-networking.html">
+        <div class="chapter-foot__dir">Next &rarr;</div>
+        <div class="chapter-foot__title">Networking Inside the Cluster</div>
+      </a>
+      <a class="chapter-foot__back" href="index.html">↑ Contents</a>
+    </nav>
+
+  </article>
+
+  <aside class="rail">
+    <h4>On this page</h4>
+    <ul></ul>
+  </aside>
+
+</div>
+
+</body>
+</html>
